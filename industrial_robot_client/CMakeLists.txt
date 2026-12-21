@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(ament_cmake REQUIRED)
+find_package(Threads REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(control_msgs REQUIRED)
@@ -19,7 +20,6 @@ include_directories(${simple_message_INCLUDE_DIRS})
 find_package(trajectory_msgs REQUIRED)
 find_package(urdf REQUIRED)
 
-find_package(Boost REQUIRED COMPONENTS system thread)
 
 set(SRC_FILES src/joint_relay_handler.cpp
               src/joint_trajectory_downloader.cpp
@@ -27,7 +27,8 @@ set(SRC_FILES src/joint_relay_handler.cpp
               src/joint_trajectory_streamer.cpp
               src/robot_state_interface.cpp
               src/robot_status_relay_handler.cpp
-              src/utils.cpp)
+              src/utils.cpp
+              src/joint_trajectory_action.cpp)
 
 include_directories(include)
 
@@ -47,13 +48,13 @@ include_directories(include)
 
 add_library(${PROJECT_NAME} ${SRC_FILES})
 ament_target_dependencies(${PROJECT_NAME} rclcpp rclcpp_action control_msgs industrial_msgs industrial_utils sensor_msgs std_msgs trajectory_msgs urdf)
-target_link_libraries(${PROJECT_NAME} simple_message::simple_message)
+target_link_libraries(${PROJECT_NAME} simple_message::simple_message Threads::Threads)
 target_compile_definitions(${PROJECT_NAME} PUBLIC
   SIMPLE_MESSAGE_USE_ROS SIMPLE_MESSAGE_LINUX)
 
 add_library(${PROJECT_NAME}_bswap ${SRC_FILES})
 ament_target_dependencies(${PROJECT_NAME}_bswap rclcpp rclcpp_action control_msgs industrial_msgs industrial_utils sensor_msgs std_msgs trajectory_msgs urdf)
-target_link_libraries(${PROJECT_NAME}_bswap simple_message::simple_message_bswap)
+target_link_libraries(${PROJECT_NAME}_bswap simple_message::simple_message_bswap Threads::Threads)
 target_compile_definitions(${PROJECT_NAME}_bswap PUBLIC
   SIMPLE_MESSAGE_USE_ROS SIMPLE_MESSAGE_LINUX BYTE_SWAPPING)
 
@@ -120,8 +121,7 @@ target_compile_definitions(motion_download_interface_bswap PRIVATE
   SIMPLE_MESSAGE_USE_ROS SIMPLE_MESSAGE_LINUX BYTE_SWAPPING)
 
 add_executable(joint_trajectory_action
-  src/generic_joint_trajectory_action_node.cpp
-  src/joint_trajectory_action.cpp)
+  src/generic_joint_trajectory_action_node.cpp)
 ament_target_dependencies(joint_trajectory_action rclcpp rclcpp_action)
 target_link_libraries(joint_trajectory_action ${PROJECT_NAME})
 
@@ -131,7 +131,9 @@ target_link_libraries(joint_trajectory_action ${PROJECT_NAME})
 # Testing - Only performed on normal (non byte swapped library)
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(utest_robot_client test/utest.cpp)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(loopback test/test_loopback.py TIMEOUT 240)
+  ament_add_gtest(utest_robot_client test/utest.cpp test/transfer.cpp)
   ament_target_dependencies(utest_robot_client rclcpp)
   target_link_libraries(utest_robot_client
     ${PROJECT_NAME})
@@ -139,6 +141,7 @@ endif()
 
 install(
   TARGETS ${PROJECT_NAME} ${PROJECT_NAME}_bswap
+  EXPORT industrial_robot_clientTargets
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin)
@@ -161,4 +164,11 @@ install(
 install(DIRECTORY config launch
   DESTINATION share/${PROJECT_NAME})
 
+foreach(target ${PROJECT_NAME} ${PROJECT_NAME}_bswap)
+  target_include_directories(${target} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+endforeach()
+ament_export_targets(industrial_robot_clientTargets HAS_LIBRARY_TARGET)
+ament_export_dependencies(Threads)
+ament_export_include_directories(include)
+ament_export_dependencies(rclcpp rclcpp_action control_msgs industrial_msgs industrial_utils sensor_msgs simple_message std_msgs trajectory_msgs urdf)
 ament_package()

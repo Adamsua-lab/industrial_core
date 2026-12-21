@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <chrono>
 /*
  * Software License Agreement (BSD License)
  *
@@ -61,8 +63,8 @@ namespace industrial
           // direct pointer-access to data values
           std::vector<char> localBuffer;
           buffer.copyTo(localBuffer);
-          rc = rawSendBytes(&localBuffer[0], localBuffer.size());
-          if (this->SOCKET_FAIL != rc)
+          rc = localBuffer.empty() ? 0 : rawSendBytes(localBuffer.data(), localBuffer.size());
+          if (rc == static_cast<int>(localBuffer.size()))
           {
             rtn = true;
           }
@@ -97,96 +99,52 @@ namespace industrial
 
     bool SimpleSocket::receiveBytes(ByteArray & buffer, shared_int num_bytes, shared_int timeout_ms)
     {
-      int rc = this->SOCKET_FAIL;
-      bool rtn = false;
-      shared_int remainBytes = num_bytes;
-      shared_int remainTimeMs = timeout_ms;
-      bool ready, error;
-
-      // Reset the buffer (this is not required since the buffer length should
-      // ensure that we don't read any of the garbage that may be left over from
-      // a previous read), but it is good practice.
-
-      memset(&this->buffer_, 0, sizeof(this->buffer_));
-
-      // Doing a sanity check to determine if the byte array buffer is smaller than
-      // what can be received by the socket.
-      if (this->MAX_BUFFER_SIZE > buffer.getMaxBufferSize())
+      if (num_bytes < 0 || num_bytes > MAX_BUFFER_SIZE) { invalidate(); return false; }
+      buffer.init();
+      if (!isConnected()) return false;
+      if (!num_bytes) return true;
+      const auto deadline = std::min(frame_deadline_, std::chrono::steady_clock::now() +
+          std::chrono::milliseconds(std::max(0, timeout_ms)));
+      int remaining = num_bytes;
+      while (remaining > 0)
       {
-        LOG_WARN("Socket buffer max size: %u, is larger than byte array buffer: %u",
-            this->MAX_BUFFER_SIZE, buffer.getMaxBufferSize());
-      }
-      if (this->isConnected())
-      {
-        buffer.init();
-        while (remainBytes > 0 && (timeout_ms < 0 || remainTimeMs > 0))
+#if defined(SIMPLE_MESSAGE_USE_ROS) || defined(ROS)
+        if (!rclcpp::ok()) { invalidate(); return false; }
+#endif
+        int wait = timeout_ms == 0 ? 0 : SOCKET_POLL_TO;
+        if (timeout_ms > 0)
         {
-          // Polling the socket results in an "interruptable" socket read.  This
-          // allows Control-C to break out of a socket read.  Without polling,
-          // a sig-term is required to kill a program in a socket read function.
-          if (this->rawPoll(this->SOCKET_POLL_TO, ready, error))
+          auto left = smpl_msg_connection::remainingMilliseconds(deadline - std::chrono::steady_clock::now());
+          if (left == 0)
           {
-            if(ready)
+            // A raw idle poll consumes nothing. receiveMsg invalidates any failed frame.
+            if (remaining != num_bytes)
             {
-              rc = rawReceiveBytes(this->buffer_, remainBytes);
-              if (this->SOCKET_FAIL == rc)
-              {
-                this->logSocketError("Socket received failed", rc, errno);
-                remainBytes = 0;
-                rtn = false;
-                break;
-              }
-              else if (0 == rc)
-              {
-                LOG_WARN("Recieved zero bytes: %u", rc);
-                remainBytes = 0;
-                rtn = false;
-                break;
-              }
-              else
-              {
-                remainBytes = remainBytes - rc;
-                remainTimeMs = timeout_ms;  // Reset the timeout on successful read
-                LOG_COMM("Byte array receive, bytes read: %u, bytes reqd: %u, bytes left: %u",
-                    rc, num_bytes, remainBytes);
-                buffer.load(&this->buffer_, rc);
-                if (remainBytes <= 0) {
-                  rtn = true;
-                }
-              }
+              invalidate();
             }
-            else if(error)
-            {
-              LOG_ERROR("Socket poll returned an error");
-              rtn = false;
-              break;
-            }
-            else
-            {
-              LOG_ERROR("Uknown error from socket poll");
-              rtn = false;
-              break;
-            }
+            return false;
           }
-          else
-          {
-            remainTimeMs = remainTimeMs - this->SOCKET_POLL_TO;
-            LOG_COMM("Socket poll timeout, trying again");
-          }
+          wait = std::min<int>(wait, left);
         }
+        bool ready = false, error = false;
+        if (!rawPoll(wait, ready, error) && !error && timeout_ms != 0)
+        {
+          continue;
+        }
+        if (error || !ready)
+        {
+          if (error || remaining != num_bytes)
+          {
+            invalidate();
+          }
+          return false;
+        }
+        int count = rawReceiveBytes(buffer_, remaining);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0 || count > remaining || !buffer.load(buffer_, count)) { invalidate(); return false; }
+        remaining -= count;
       }
-      else
-      {
-        LOG_WARN("Not connected, bytes not received");
-        rtn = false;
-      }
-
-      // Close the socket on all failures except timeouts
-      if (!rtn && (timeout_ms < 0 || remainTimeMs > 0))
-      {
-        this->setConnected(false);
-      }
-      return rtn;
+      return true;
     }
 
   }  //simple_socket

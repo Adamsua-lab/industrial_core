@@ -31,6 +31,7 @@
 
 #include "industrial_robot_client/joint_trajectory_streamer.h"
 #include <rclcpp/rclcpp.hpp>
+#include "trajectory_command.h"
 
 using industrial::simple_message::SimpleMessage;
 
@@ -42,86 +43,53 @@ namespace joint_trajectory_streamer
 bool JointTrajectoryStreamer::init(SmplMsgConnection* connection, const std::vector<std::string> &joint_names,
                                    const std::map<std::string, double> &velocity_limits)
 {
-  bool rtn = true;
-
-  RCLCPP_INFO(rclcpp::get_logger("joint_trajectory_streamer"), "JointTrajectoryStreamer: init");
-
-  rtn &= JointTrajectoryInterface::init(connection, joint_names, velocity_limits);
-
-  this->mutex_.lock();
-  this->current_point_ = 0;
-  this->state_ = TransferStates::IDLE;
-  this->streaming_thread_ =
-      new std::thread(std::bind(&JointTrajectoryStreamer::streamingThread, this));
-  RCLCPP_INFO(rclcpp::get_logger("joint_trajectory_streamer"), "Unlocking mutex");
-  this->mutex_.unlock();
-
-  return rtn;
+  if (streaming_thread_ || !JointTrajectoryInterface::init(connection, joint_names, velocity_limits))
+  {
+    return false;
+  }
+  stop_requested_ = false;
+  current_point_ = 0;
+  state_ = TransferStates::IDLE;
+  streaming_thread_ = new std::thread(&JointTrajectoryStreamer::streamingThread, this);
+  return true;
 }
 
 JointTrajectoryStreamer::~JointTrajectoryStreamer()
 {
+  {
+    std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+    stop_requested_ = true;
+  }
+  wake_.notify_one();
+  if (streaming_thread_ && streaming_thread_->joinable()) streaming_thread_->join();
   delete this->streaming_thread_;
 }
 
 void JointTrajectoryStreamer::jointTrajectoryCB(const trajectory_msgs::msg::JointTrajectory::SharedPtr msg)
 {
-  RCLCPP_INFO(rclcpp::get_logger("joint_trajectory_streamer"), "Receiving joint trajectory message");
-
-  // read current state value (should be atomic)
-  const auto state = this->state_;
-
-  RCLCPP_DEBUG(rclcpp::get_logger("joint_trajectory_streamer"), "Current state is: %d", state);
-
-  // always request a stop of current trajectory execution if an empty trajectory
-  // is received. We handle this separately from the check below, as the server
-  // might be executing a trajectory which this client has already finished
-  // uploading (due to buffering on the server side fi), and then our local state
-  // would be "IDLE", and we'd end up not sending the stop request.
-  if (msg->points.empty())
+  std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+  if (!msg->points.empty() && state_ != TransferStates::IDLE)
   {
-    RCLCPP_INFO(rclcpp::get_logger("joint_trajectory_streamer"), "Empty trajectory received while in state: %s. Canceling current trajectory.",
-      TransferStates::to_string(state).c_str());
-    this->mutex_.lock();
     trajectoryStop();
-    this->mutex_.unlock();
+    last_command_success_ = false;
     return;
   }
-
-  // if we're currently streaming a trajectory and we're requested to stream another
-  // we complain, as splicing is not supported. Cancellation of the current trajectory
-  // should first be requested, then a new trajectory started.
-  if (TransferStates::IDLE != state)
-  {
-    RCLCPP_ERROR(rclcpp::get_logger("joint_trajectory_streamer"), "Trajectory splicing not yet implemented, stopping current motion.");
-    this->mutex_.lock();
-    trajectoryStop();
-    this->mutex_.unlock();
-    return;
-  }
-
-  // calc new trajectory
-  std::vector<JointTrajPtMessage> new_traj_msgs;
-  if (!trajectory_to_msgs(msg, &new_traj_msgs))
-    return;
-
-  // send command messages to robot
-  send_to_robot(new_traj_msgs);
+  JointTrajectoryInterface::jointTrajectoryCB(msg);
 }
 
 bool JointTrajectoryStreamer::send_to_robot(const std::vector<JointTrajPtMessage>& messages)
 {
-  RCLCPP_INFO(rclcpp::get_logger("joint_trajectory_streamer"), "Loading trajectory, setting state to streaming");
-  this->mutex_.lock();
+  std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+  if (messages.empty() || state_ != TransferStates::IDLE || stopping_ || !ensureConnection())
   {
-    RCLCPP_INFO(rclcpp::get_logger("joint_trajectory_streamer"), "Executing trajectory of size: %d", (int)messages.size());
-    this->current_traj_ = messages;
-    this->current_point_ = 0;
-    this->state_ = TransferStates::STREAMING;
-    this->streaming_start_ = rclcpp::Clock().now();
+    return false;
   }
-  this->mutex_.unlock();
-
+  asynchronous_ = true;
+  current_traj_ = messages;
+  current_point_ = 0;
+  state_ = TransferStates::STREAMING;
+  streaming_start_ = node_->now();
+  wake_.notify_one();
   return true;
 }
 
@@ -145,90 +113,51 @@ bool JointTrajectoryStreamer::trajectory_to_msgs(const trajectory_msgs::msg::Joi
 
 void JointTrajectoryStreamer::streamingThread()
 {
-  JointTrajPtMessage jtpMsg;
-  int connectRetryCount = 1;
-
-  RCLCPP_INFO(rclcpp::get_logger("joint_trajectory_streamer"), "Starting joint trajectory streamer thread");
-  while (rclcpp::ok())
+  while (rclcpp::ok() && !stop_requested_)
   {
-    rclcpp::sleep_for(std::chrono::milliseconds(5));
-
-    // automatically re-establish connection, if required
-    if (connectRetryCount-- > 0)
+    std::unique_lock<std::recursive_mutex> guard(command_mutex_);
+    wake_.wait(guard, [this] {
+      return stop_requested_ || (state_ == TransferStates::STREAMING && !stopping_);
+    });
+    if (stop_requested_ || !rclcpp::ok())
     {
-      RCLCPP_INFO(rclcpp::get_logger("joint_trajectory_streamer"), "Connecting to robot motion server");
-      this->connection_->makeConnect();
-      rclcpp::sleep_for(std::chrono::milliseconds(250));  // wait for connection
-
-      if (this->connection_->isConnected())
-        connectRetryCount = 0;
-      else if (connectRetryCount <= 0)
-      {
-        RCLCPP_ERROR(rclcpp::get_logger("joint_trajectory_streamer"), "Timeout connecting to robot controller.  Send new motion command to retry.");
-        this->state_ = TransferStates::IDLE;
-      }
-      continue;
+      break;
     }
-
-    this->mutex_.lock();
 
     SimpleMessage msg, reply;
-        
-    switch (this->state_)
+    if (!connection_->isConnected() || !current_traj_[current_point_].toRequest(msg) ||
+        !connection_->sendAndReceiveMsg(msg, reply, 1000, false) ||
+        reply.getMessageType() != msg.getMessageType() ||
+        reply.getCommType() != industrial::simple_message::CommTypes::SERVICE_REPLY ||
+        reply.getReplyCode() != industrial::simple_message::ReplyTypes::SUCCESS)
     {
-      case TransferStates::IDLE:
-        rclcpp::sleep_for(std::chrono::milliseconds(10));  //  loop while waiting for new trajectory
-        break;
-
-      case TransferStates::STREAMING:
-        if (this->current_point_ >= (int)this->current_traj_.size())
-        {
-          RCLCPP_INFO(rclcpp::get_logger("joint_trajectory_streamer"), "Trajectory streaming complete, setting state to IDLE");
-          this->state_ = TransferStates::IDLE;
-          break;
-        }
-
-        if (!this->connection_->isConnected())
-        {
-          RCLCPP_DEBUG(rclcpp::get_logger("joint_trajectory_streamer"), "Robot disconnected.  Attempting reconnect...");
-          connectRetryCount = 5;
-          break;
-        }
-
-        jtpMsg = this->current_traj_[this->current_point_];
-        jtpMsg.toRequest(msg);
-
-        RCLCPP_DEBUG(rclcpp::get_logger("joint_trajectory_streamer"), "Sending joint trajectory point");
-        if (this->connection_->sendAndReceiveMsg(msg, reply, false))
-        {
-          this->current_point_++;
-          RCLCPP_INFO(rclcpp::get_logger("joint_trajectory_streamer"), "Point[%d of %d] sent to controller",
-                   this->current_point_, (int)this->current_traj_.size());
-        }
-        else
-          RCLCPP_WARN(rclcpp::get_logger("joint_trajectory_streamer"), "Failed sent joint point, will try again");
-
-        break;
-      default:
-        RCLCPP_ERROR(rclcpp::get_logger("joint_trajectory_streamer"), "Joint trajectory streamer: unknown state");
-        this->state_ = TransferStates::IDLE;
-        break;
+      discardSession();
+      report(command::failed);
+      RCLCPP_ERROR(node_->get_logger(), "Point %d rejected or unconfirmed", current_point_);
     }
-
-    this->mutex_.unlock();
+    else if (++current_point_ < static_cast<int>(current_traj_.size()))
+    {
+      report(command::progress);
+      guard.unlock();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      continue;
+    }
+    else
+    {
+      report(command::sent);
+    }
+    current_traj_.clear();
+    state_ = TransferStates::IDLE;
   }
-
-  RCLCPP_WARN(rclcpp::get_logger("joint_trajectory_streamer"), "Exiting trajectory streamer thread");
 }
 
 void JointTrajectoryStreamer::trajectoryStop()
 {
+  std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+  state_ = TransferStates::IDLE;
+  current_traj_.clear();
   JointTrajectoryInterface::trajectoryStop();
-
-  RCLCPP_DEBUG(rclcpp::get_logger("joint_trajectory_streamer"), "Stop command sent, entering idle mode");
-  this->state_ = TransferStates::IDLE;
 }
 
 } //joint_trajectory_streamer
 } //industrial_robot_client
-

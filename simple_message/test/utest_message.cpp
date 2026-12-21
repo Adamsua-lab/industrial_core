@@ -373,3 +373,101 @@ TEST(RobotStatus, Comms)
   ASSERT_TRUE(statusRecv==statusSend);
 }
 
+
+TEST(JointTraj, WireSizeAndBounds)
+{
+  using industrial::byte_array::ByteArray;
+  using namespace industrial::shared_types;
+  JointTraj source, decoded;
+  JointTrajPt point;
+  ByteArray data;
+  EXPECT_EQ(industrial::joint_traj_pt::SpecialSeqValues::START_TRAJECTORY_DOWNLOAD, -1);
+  EXPECT_EQ(industrial::joint_traj_pt::SpecialSeqValues::END_TRAJECTORY, -3);
+  EXPECT_EQ(industrial::joint_traj_pt::SpecialSeqValues::STOP_TRAJECTORY, -4);
+  EXPECT_FALSE(source.load(&data));
+  EXPECT_EQ(source.byteLength(), 0u);
+  ASSERT_TRUE(data.load(point));
+  EXPECT_EQ(data.getBufferSize(), point.byteLength());
+  EXPECT_EQ(point.byteLength(), sizeof(shared_real) == 4 ? 52u : 100u);
+  for (int i = 1; i <= source.getMaxNumPoints(); ++i)
+  {
+    point.setSequence(i);
+    ASSERT_TRUE(source.addPoint(point));
+    if (i == 1 || i == 3 || source.isFull())
+    {
+      ByteArray frame;
+      ASSERT_TRUE(frame.load(source));
+      EXPECT_EQ(frame.getBufferSize(), source.byteLength());
+      ASSERT_TRUE(frame.unload(decoded));
+      EXPECT_TRUE(decoded == source);
+      EXPECT_EQ(frame.getBufferSize(), 0u);
+    }
+  }
+  EXPECT_FALSE(source.getPoint(source.size(), point));
+  for (shared_int count : {-1, 0, 1, 201})
+  {
+    ByteArray bad;
+    ASSERT_TRUE(bad.load(count));
+    EXPECT_FALSE(bad.unload(decoded));
+    EXPECT_TRUE(decoded == source);
+  }
+  EXPECT_FALSE(source.getPoint(-1, point));
+}
+
+#ifndef BYTE_SWAPPING
+#include <thread>
+TEST(TcpDeadline, ReadyAndFragmented)
+{
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in local{};
+  local.sin_family = AF_INET;
+  local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t n = sizeof(local);
+  ASSERT_EQ(bind(fd, reinterpret_cast<sockaddr*>(&local), n), 0);
+  ASSERT_EQ(getsockname(fd, reinterpret_cast<sockaddr*>(&local), &n), 0);
+  ASSERT_EQ(listen(fd, 2), 0);
+  TcpClient client;
+  char host[] = "127.0.0.1";
+  ASSERT_TRUE(client.init(host, ntohs(local.sin_port)) && client.makeConnect());
+  int first = accept(fd, nullptr, nullptr);
+  SimpleMessage msg;
+  EXPECT_FALSE(client.receiveMsg(msg, 25));
+  EXPECT_FALSE(client.isConnected());
+  int reply[] = {12, 11, 3, 1};
+  send(first, reply, sizeof(reply), MSG_NOSIGNAL);
+  close(first);
+  ASSERT_TRUE(client.makeConnect());
+  int second = accept(fd, nullptr, nullptr);
+  reply[3] = 2;
+  for (int timeout : {200, 1, 0})
+  {
+    ASSERT_EQ(send(second, reply, sizeof(reply), MSG_NOSIGNAL), 16);
+    ASSERT_TRUE(client.isReadyReceive(100));
+    ASSERT_TRUE(client.receiveMsg(msg, timeout));
+    EXPECT_EQ(msg.getReplyCode(), 2);
+  }
+  std::thread slow([&]{
+    for (int word : reply)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      send(second, &word, 4, MSG_NOSIGNAL);
+    }
+  });
+  EXPECT_FALSE(client.receiveMsg(msg, 100));
+  EXPECT_FALSE(client.isConnected());
+  slow.join();
+  close(second);
+  close(fd);
+}
+#endif
+
+TEST(TcpDeadline, Rounding)
+{
+  using industrial::smpl_msg_connection::remainingMilliseconds;
+  using namespace std::chrono_literals;
+  EXPECT_EQ(remainingMilliseconds(-1ns), 0);
+  EXPECT_EQ(remainingMilliseconds(0ns), 0);
+  EXPECT_EQ(remainingMilliseconds(1ns), 1);
+  EXPECT_EQ(remainingMilliseconds(1ms), 1);
+  EXPECT_EQ(remainingMilliseconds(1001us), 2);
+}

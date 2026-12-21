@@ -60,7 +60,7 @@ bool isWithinRange(const std::vector<double> & lhs, const std::vector<double> & 
     // This loop will not run for empty vectors, results in return of true
     for (size_t i = 0; i < lhs.size(); ++i)
     {
-      if (fabs(lhs[i] - rhs[i]) > fabs(half_range))
+      if (!std::isfinite(lhs[i]) || !std::isfinite(rhs[i]) || !std::isfinite(full_range) || fabs(lhs[i] - rhs[i]) > fabs(half_range))
       {
         rtn = false;
         break;
@@ -147,7 +147,7 @@ bool isWithinRange(const std::vector<std::string> & keys, const std::map<std::st
     // This loop will not run for empty vectors, results in return of true
     for (size_t i = 0; i < keys.size(); ++i)
     {
-      if (fabs(lhs.at(keys[i]) - rhs.at(keys[i])) > fabs(half_range))
+      if (!std::isfinite(lhs.at(keys[i])) || !std::isfinite(rhs.at(keys[i])) || !std::isfinite(full_range) || fabs(lhs.at(keys[i]) - rhs.at(keys[i])) > fabs(half_range))
       {
         rtn = false;
         break;

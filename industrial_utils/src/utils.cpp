@@ -72,58 +72,37 @@ bool isSame(const std::vector<std::string> & lhs, const std::vector<std::string>
 bool findChainJointNames(const urdf::LinkConstSharedPtr &link, bool ignore_fixed,
 		                 std::vector<std::string> &joint_names)
 {
-  typedef std::vector<urdf::JointSharedPtr > joint_list;
-  typedef std::vector<urdf::LinkSharedPtr > link_list;
-  std::string found_joint, found_link;
-
-  // check for joints directly connected to this link
-  const joint_list &joints = link->child_joints;
-  RCLCPP_DEBUG(rclcpp::get_logger("industrial_utils"), "Found %lu child joints:", joints.size());
-  for (joint_list::const_iterator it=joints.begin(); it!=joints.end(); ++it)
+  if (!link)
   {
-    RCLCPP_DEBUG(rclcpp::get_logger("industrial_utils"), "  %s: type %d", (*it)->name.c_str(), (*it)->type);
-    if (ignore_fixed && (*it)->type == urdf::Joint::FIXED)
-      continue;
-
-    if (found_joint.empty())
-    {
-      found_joint = (*it)->name;
-      joint_names.push_back(found_joint);
-    }
-    else
-    {
-      RCLCPP_WARN(rclcpp::get_logger("industrial_utils"), "Unable to find chain in URDF.  Branching joints: %s and %s",
-        found_joint.c_str(), (*it)->name.c_str());
-      return false;  // branching tree (multiple valid child-joints)
-    }
+    return false;
   }
-
-  // check for joints connected to children of this link
-  const link_list &links = link->child_links;
-  std::vector<std::string> sub_joints;
-  RCLCPP_DEBUG(rclcpp::get_logger("industrial_utils"), "Found %lu child links:", links.size());
-  for (link_list::const_iterator it=links.begin(); it!=links.end(); ++it)
+  std::vector<std::string> chain;
+  for (const auto &child : link->child_links)
   {
-    RCLCPP_DEBUG(rclcpp::get_logger("industrial_utils"), "  %s", (*it)->name.c_str());
-    if (!findChainJointNames(*it, ignore_fixed, sub_joints))   // NOTE: recursive call
+    if (!child || !child->parent_joint)
+    {
       return false;
-
-    if (sub_joints.empty())
-      continue;
-
-    if (found_link.empty())
-    {
-      found_link = (*it)->name;
-      joint_names.insert(joint_names.end(), sub_joints.begin(), sub_joints.end());  // append sub_joints
     }
-    else
+    const auto &joint = child->parent_joint;
+    std::vector<std::string> branch;
+    if (!ignore_fixed || joint->type != urdf::Joint::FIXED)
     {
-      RCLCPP_WARN(rclcpp::get_logger("industrial_utils"), "Unable to find chain in URDF.  Branching links: %s and %s",
-        found_link.c_str(), (*it)->name.c_str());
-      return false;  // branching tree (multiple valid child-links)
+      branch.push_back(joint->name);
+    }
+    if (!findChainJointNames(child, ignore_fixed, branch))
+    {
+      return false;
+    }
+    if (!branch.empty())
+    {
+      if (!chain.empty())
+      {
+        return false;
+      }
+      chain.swap(branch);
     }
   }
-
+  joint_names.insert(joint_names.end(), chain.begin(), chain.end());
   return true;
 }
 

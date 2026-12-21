@@ -165,6 +165,8 @@ public:
      */
   virtual ~SimpleSocket(){}
 
+  void invalidate() override { setConnected(false); }
+
   bool isConnected()
   {
     return connected_;

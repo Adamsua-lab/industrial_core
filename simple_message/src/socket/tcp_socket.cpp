@@ -29,6 +29,9 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#if defined(SIMPLE_MESSAGE_LINUX) && !defined(_WIN32)
+#include <poll.h>
+#endif
 #ifndef FLATHEADERS
 #include "simple_message/socket/tcp_socket.h"
 #include "simple_message/log_wrapper.h"
@@ -66,7 +69,39 @@ int TcpSocket::rawSendBytes(char *buffer, shared_int num_bytes)
 {
   int rc = this->SOCKET_FAIL;
 
-  rc = SEND(this->getSockHandle(), buffer, num_bytes, 0);
+#if defined(SIMPLE_MESSAGE_LINUX) && !defined(_WIN32)
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+#endif
+  int sent = 0;
+  while (sent < num_bytes)
+  {
+#if defined(SIMPLE_MESSAGE_LINUX) && !defined(_WIN32)
+    const int left = remainingMilliseconds(deadline - std::chrono::steady_clock::now());
+    if (!left)
+    {
+      return SOCKET_FAIL;
+    }
+    rc = SEND(getSockHandle(), buffer + sent, num_bytes - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+    {
+      pollfd event{getSockHandle(), POLLOUT, 0};
+      const int ready = poll(&event, 1, left);
+      if (ready > 0 || (ready < 0 && errno == EINTR))
+      {
+        continue;
+      }
+      return SOCKET_FAIL;
+    }
+#elif defined(MSG_NOSIGNAL)
+    rc = SEND(this->getSockHandle(), buffer + sent, num_bytes - sent, MSG_NOSIGNAL);
+#else
+    rc = SEND(this->getSockHandle(), buffer + sent, num_bytes - sent, 0);
+#endif
+    if (rc < 0 && errno == EINTR) continue;
+    if (rc <= 0) return SOCKET_FAIL;
+    sent += rc;
+  }
+  rc = sent;
   
   return rc;
 }
@@ -82,6 +117,13 @@ int TcpSocket::rawReceiveBytes(char *buffer, shared_int num_bytes)
 
 bool TcpSocket::rawPoll(int timeout, bool & ready, bool & error)
 {
+#if defined(SIMPLE_MESSAGE_LINUX) && !defined(_WIN32)
+  pollfd event{getSockHandle(), POLLIN, 0};
+  const int count = poll(&event, 1, timeout);
+  ready = count > 0 && (event.revents & POLLIN);
+  error = (count < 0 && errno != EINTR) || (count > 0 && !ready);
+  return ready || error;
+#else
   timeval time;
   fd_set read, write, except;
   int rc = this->SOCKET_FAIL;
@@ -120,10 +162,15 @@ bool TcpSocket::rawPoll(int timeout, bool & ready, bool & error)
       }
     }
   } else {
-    this->logSocketError("Socket select function failed", rc, errno);
+    if (errno != EINTR)
+    {
+      error = true;
+      this->logSocketError("Socket select function failed", rc, errno);
+    }
     rtn = false;
   }
   return rtn;
+#endif
 }
 
 } //tcp_socket

@@ -30,6 +30,7 @@
  */
 
 #ifndef FLATHEADERS
+#include <chrono>
 #include "simple_message/log_wrapper.h"
 #include "simple_message/smpl_msg_connection.h"
 #include "simple_message/byte_array.h"
@@ -85,6 +86,11 @@ bool SmplMsgConnection::receiveMsg(SimpleMessage & message)
 
 bool SmplMsgConnection::receiveMsg(SimpleMessage & message, shared_int timeout_ms)
 {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms < 0 ? 0 : timeout_ms);
+  if (timeout_ms > 0)
+  {
+    frame_deadline_ = deadline;
+  }
   ByteArray lengthBuffer;
   ByteArray msgBuffer;
   int length;
@@ -99,10 +105,12 @@ bool SmplMsgConnection::receiveMsg(SimpleMessage & message, shared_int timeout_m
     rtn = lengthBuffer.unload(length);
     LOG_COMM("Message length: %d", length);
 
-    if (rtn)
+    if (rtn && length >= static_cast<int>(message.getHeaderSize()) &&
+        length <= 1019)
     {
-      rtn = this->receiveBytes(msgBuffer, length, timeout_ms);
-
+      const int remaining = timeout_ms <= 0 ? timeout_ms :
+          remainingMilliseconds(deadline - std::chrono::steady_clock::now());
+      rtn = (timeout_ms <= 0 || remaining > 0) && receiveBytes(msgBuffer, length, remaining);
       if (rtn)
       {
         rtn = message.init(msgBuffer);
@@ -126,6 +134,8 @@ bool SmplMsgConnection::receiveMsg(SimpleMessage & message, shared_int timeout_m
     rtn = false;
   }
 
+  frame_deadline_ = std::chrono::steady_clock::time_point::max();
+  if (!rtn) invalidate();
   return rtn;
 }
 
@@ -155,6 +165,7 @@ bool SmplMsgConnection::sendAndReceiveMsg(SimpleMessage & send, SimpleMessage & 
     rtn = false;
   }
 
+  if (!rtn) invalidate();
   return rtn;
 }
 

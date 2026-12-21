@@ -32,6 +32,7 @@
 #ifndef SIMPLE_MESSAGE_CONNECTION_H
 #define SIMPLE_MESSAGE_CONNECTION_H
 
+#include <chrono>
 #ifndef FLATHEADERS
 #include "simple_message/byte_array.h"
 #include "simple_message/simple_message.h"
@@ -47,6 +48,13 @@ namespace industrial
 {
 namespace smpl_msg_connection
 {
+/// Positive fractional milliseconds must still allow one poll.
+inline int remainingMilliseconds(std::chrono::steady_clock::duration left)
+{
+  return left <= std::chrono::steady_clock::duration::zero() ? 0 :
+      static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(left).count());
+}
+
 
 /**
  * \brief Defines an interface and common methods for sending simple messages 
@@ -62,6 +70,10 @@ class SmplMsgConnection
 
 {
 public:
+
+  virtual ~SmplMsgConnection() = default;
+  /// Override to isolate delayed replies and mark the session disconnected.
+  virtual void invalidate() {}
 
   // Message
 
@@ -87,7 +99,7 @@ public:
    * \brief Receives a message using the data connection with a timeout.
    *
    * \param [out] message Populated with received message
-   * \param [in] timeout_ms The timeout for receiving a message, in milliseconds
+   * \param [in] timeout_ms Frame budget in milliseconds. Zero polls, negative waits indefinitely.
    *
    * \return true if successful
    */
@@ -114,7 +126,7 @@ public:
    *
    * \param [in] send The message to send
    * \param [out] recv Populated with received message
-   * \param [in] timeout_ms The timeout for receiving a message, in milliseconds
+   * \param [in] timeout_ms Frame budget in milliseconds. Zero polls, negative waits indefinitely.
    * \param [in] verbose Turn on low level logging
    *
    * \return true if successful
@@ -137,6 +149,10 @@ public:
    * \return true on success, false otherwise
    */
   virtual bool makeConnect()=0;
+
+protected:
+  /// The single reader shares this absolute deadline across prefix and body.
+  std::chrono::steady_clock::time_point frame_deadline_ = std::chrono::steady_clock::time_point::max();
 
 private:
 

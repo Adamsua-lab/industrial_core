@@ -29,6 +29,10 @@
  * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  * POSSIBILITY OF SUCH DAMAGE.
  */
+#if defined(SIMPLE_MESSAGE_LINUX) && !defined(_WIN32)
+#include <fcntl.h>
+#include <poll.h>
+#endif
 #ifndef FLATHEADERS
 #include "simple_message/socket/tcp_client.h"
 #include "simple_message/log_wrapper.h"
@@ -78,10 +82,12 @@ bool TcpClient::init(char *buff, int port_num)
   if (0 == GETADDRINFO(buff, NULL, &hints, &result))
   {
     this->sockaddr_ = *((sockaddr_in *)result->ai_addr);
+    freeaddrinfo(result);
   }
   else
   {
-    this->sockaddr_.sin_addr.s_addr = INET_ADDR(buff);
+    LOG_ERROR("Unable to resolve TCP host");
+    return false;
   }
   this->sockaddr_.sin_port = HTONS(port_num);
 
@@ -102,7 +108,24 @@ bool TcpClient::makeConnect()
     return false;
   }
 
+#if defined(SIMPLE_MESSAGE_LINUX) && !defined(_WIN32)
+  const int fd = getSockHandle();
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
+  int rc = CONNECT(fd, (sockaddr *)&sockaddr_, sizeof(sockaddr_));
+  if (rc < 0 && errno == EINPROGRESS)
+  {
+    pollfd event{fd, POLLOUT, 0};
+    int ready = poll(&event, 1, 1000);
+    int error = 0; socklen_t len = sizeof(error);
+    rc = (ready > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) == 0 && error == 0) ? 0 : -1;
+  }
+  fcntl(fd, F_SETFL, flags);
+  timeval bound{1, 0};
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &bound, sizeof(bound));
+#else
   int rc = CONNECT(this->getSockHandle(), (sockaddr *)&sockaddr_, sizeof(sockaddr_));
+#endif
   if (SOCKET_FAIL == rc)
   {
     logSocketError("Failed to connect to server", rc, errno);

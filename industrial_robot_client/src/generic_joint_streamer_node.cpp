@@ -41,7 +41,7 @@ int main(int argc, char** argv)
 
   // launch the default JointTrajectoryStreamer connection/handlers
   JointTrajectoryStreamer motionInterface;
-  motionInterface.init();
+  if (!motionInterface.init()) { rclcpp::shutdown(); return 1; }
   motionInterface.run();
 
   rclcpp::shutdown();

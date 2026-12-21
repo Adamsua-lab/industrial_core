@@ -32,7 +32,10 @@
 #ifndef JOINT_TRAJECTORY_INTERFACE_H
 #define JOINT_TRAJECTORY_INTERFACE_H
 
+#include <atomic>
+#include <std_msgs/msg/string.hpp>
 #include <map>
+#include <mutex>
 #include <vector>
 #include <string>
 
@@ -69,7 +72,7 @@ public:
  /**
   * \brief Default constructor.
   */
-    JointTrajectoryInterface() : default_joint_pos_(0.0), default_vel_ratio_(0.1), default_duration_(10.0) {};
+    JointTrajectoryInterface() : last_time_(0.0), connection_(nullptr), default_joint_pos_(0.0), default_vel_ratio_(0.1), default_duration_(10.0) {};
 
     /**
      * \brief Initialize robot connection using default method.
@@ -117,9 +120,28 @@ public:
 
 protected:
 
-  /**
-   * \brief Send a stop command to the robot
-   */
+  /// Serialize queue changes and socket exchanges, including synchronous overrides.
+  std::recursive_mutex command_mutex_;
+  /// Legacy void overrides must explicitly set this result for each call.
+  bool last_command_success_ = false;
+  double last_time_;
+  std::atomic<bool> stopping_{false};
+  std::string owner_;
+  bool asynchronous_ = false;
+  bool transferred_ = false;
+  rclcpp::TimerBase::SharedPtr monitor_;
+  /// Report an event only for the owner of the current transfer.
+  void report(const std::string &event);
+  /// A custom connection that cannot discard an ambiguous session fails closed.
+  void discardSession();
+  /// Reconnect only before a new operation, never partway through a trajectory.
+  bool ensureConnection();
+  bool session_invalid_ = false;
+  /// Explicit per-operation result. The default adapts legacy void callbacks.
+  virtual bool executeCommand(trajectory_msgs::msg::JointTrajectory::SharedPtr msg);
+  /// Gate public topic and service calls while the action owns the channel.
+  bool dispatch(trajectory_msgs::msg::JointTrajectory::SharedPtr msg);
+  /// Send the controller-specific STOP and record the outcome.
   virtual void trajectoryStop();
 
   /**
@@ -257,7 +279,11 @@ protected:
 
 
 private:
-  static JointTrajPtMessage create_message(int seq, std::vector<double> joint_pos, double velocity, double duration);
+  rclcpp::Subscription<trajectory_msgs::msg::JointTrajectory>::SharedPtr tracked_commands_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr events_;
+  /// Process ordered commands from the action node.
+  void trackedCommand(trajectory_msgs::msg::JointTrajectory::SharedPtr msg);
+  static JointTrajPtMessage create_message(int seq, const std::vector<double> &joint_pos, double velocity, double duration);
 
   /**
    * \brief Callback function registered to ROS CmdJointTrajectory service

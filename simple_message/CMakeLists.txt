@@ -33,6 +33,7 @@ find_package(industrial_msgs REQUIRED)
 # and simple_message_float64) are all included (this is bad).
 
 include_directories(include)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Build static libs, to reduce dependency-chaining for industrial_robot_client
 set(ROS_BUILD_STATIC_LIBS true)
@@ -133,7 +134,11 @@ install(
     DIRECTORY include/${PROJECT_NAME}/
     DESTINATION include/${PROJECT_NAME})
 
+foreach(target ${PROJECT_NAME} ${PROJECT_NAME}_bswap ${PROJECT_NAME}_float64)
+  target_include_directories(${target} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+endforeach()
 ament_export_include_directories(include)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 ament_export_targets(simple_messageTargets HAS_LIBRARY_TARGET)
 ament_export_dependencies(rclcpp industrial_msgs)
 

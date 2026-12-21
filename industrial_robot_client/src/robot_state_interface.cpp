@@ -52,7 +52,7 @@ bool RobotStateInterface::init(std::string default_ip, int default_port)
 {
   auto node = rclcpp::Node::make_shared("robot_state_interface_init");
   std::string ip;
-  int port;
+  int64_t port;
 
   // override IP/port with ROS params, if available
   node->declare_parameter("robot_ip_address", default_ip);
@@ -66,16 +66,16 @@ bool RobotStateInterface::init(std::string default_ip, int default_port)
     RCLCPP_ERROR(node->get_logger(), "No valid robot IP address found.  Please set ROS 'robot_ip_address' param");
     return false;
   }
-  if (port <= 0)
+  if (port <= 0 || port > 65535)
   {
     RCLCPP_ERROR(node->get_logger(), "No valid robot IP port found.  Please set ROS 'port' param");
     return false;
   }
 
-  char* ip_addr = strdup(ip.c_str());  // connection.init() requires "char*", not "const char*"
-  RCLCPP_INFO(node->get_logger(), "Robot state connecting to IP address: '%s:%d'", ip_addr, port);
-  default_tcp_connection_.init(ip_addr, port);
-  free(ip_addr);
+  if (!default_tcp_connection_.init(ip.data(), port))
+  {
+    return false;
+  }
 
   return init(&default_tcp_connection_);
 }

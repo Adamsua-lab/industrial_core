@@ -89,7 +89,7 @@ bool JointTraj::getPoint(shared_int index, JointTrajPt & point)
 {
 	bool rtn = false;
 
-	if (index < this->size())
+	if (index >= 0 && index < this->size())
 	{
 		point.copyFrom(this->points_[index]);
 		rtn = true;
@@ -174,33 +174,25 @@ bool JointTraj::load(industrial::byte_array::ByteArray *buffer)
 
 bool JointTraj::unload(industrial::byte_array::ByteArray *buffer)
 {
-	bool rtn = false;
-	JointTrajPt value;
-
-	LOG_COMM("Executing joint trajectory unload");
-
-	rtn = buffer->unload(this->size_);
-
-	if(rtn)
+	shared_int count;
+	JointTrajPt point;
+	if (!buffer->unload(count) || count <= 0 || count > getMaxNumPoints() ||
+	    buffer->getBufferSize() < count * point.byteLength())
 	{
-		for (int i = this->size() - 1; i >= 0; i--)
+		return false;
+	}
+	JointTraj decoded;
+	for (shared_int i = count; i > 0; --i)
+	{
+		if (!buffer->unload(decoded.points_[i - 1]))
 		{
-			rtn = buffer->unload(value);
-			if (!rtn)
-			{
-				LOG_ERROR("Failed to unload message point: %d from data[%d]", i, buffer->getBufferSize());
-				break;
-			}
-			this->points_[i].copyFrom(value);
+			return false;
 		}
 	}
-	else
-	{
-		LOG_ERROR("Failed to unload trajectory size");
-	}
-	return rtn;
+	decoded.size_ = count;
+	copyFrom(decoded);
+	return true;
 }
 
 }
 }
-

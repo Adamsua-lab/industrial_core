@@ -31,6 +31,7 @@
 
 #include "industrial_robot_client/joint_trajectory_downloader.h"
 #include <rclcpp/rclcpp.hpp>
+#include "trajectory_command.h"
 
 namespace industrial_robot_client
 {
@@ -42,43 +43,76 @@ namespace SpecialSeqValues = industrial::joint_traj_pt::SpecialSeqValues;
 
 bool JointTrajectoryDownloader::send_to_robot(const std::vector<JointTrajPtMessage>& messages)
 {
-  bool rslt=true;
-  std::vector<JointTrajPtMessage> points(messages);
-  SimpleMessage msg;
-
-  // Trajectory download requires at least two points (START/END)
-  if (points.size() < 2)
-    points.push_back(JointTrajPtMessage(points[0]));
-
-  // The first and last points are assigned special sequence values
-  points.begin()->setSequence(SpecialSeqValues::START_TRAJECTORY_DOWNLOAD);
-  points.back().setSequence(SpecialSeqValues::END_TRAJECTORY);
-
-  if (!this->connection_->isConnected())
+  std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+  if (messages.empty() || !queue_.empty() || !ensureConnection())
   {
-    RCLCPP_WARN(rclcpp::get_logger("joint_trajectory_downloader"), "Attempting robot reconnection");
-    this->connection_->makeConnect();
+    return false;
+  }
+  queue_ = messages;
+  if (queue_.size() == 1)
+  {
+    queue_.push_back(queue_.front());
+  }
+  queue_.front().setSequence(SpecialSeqValues::START_TRAJECTORY_DOWNLOAD);
+  queue_.back().setSequence(SpecialSeqValues::END_TRAJECTORY);
+  next_ = 0;
+  auto send_point = [this]() {
+    SimpleMessage msg;
+    if (!queue_[next_].toTopic(msg) || !connection_->sendMsg(msg))
+    {
+      discardSession();
+      queue_.clear();
+      return false;
+    }
+    if (++next_ == queue_.size())
+    {
+      queue_.clear();
+    }
+    return true;
+  };
+  if (owner_.empty())
+  {
+    while (!queue_.empty())
+    {
+      if (!send_point())
+      {
+        return false;
+      }
+    }
+    return true;
   }
 
-  RCLCPP_INFO(rclcpp::get_logger("joint_trajectory_downloader"), "Sending trajectory points, size: %d", (int)points.size());
+  asynchronous_ = true;
+  download_ = node_->create_wall_timer(std::chrono::milliseconds(1), [this, send_point]() {
+    std::lock_guard<std::recursive_mutex> lock(command_mutex_);
+    if (queue_.empty() || stopping_)
+    {
+      return;
+    }
+    const bool ok = send_point();
+    if (queue_.empty())
+    {
+      download_->cancel();
+      report(ok ? command::sent : command::failed);
+    }
+    else if (next_ % 100 == 0)
+    {
+      report(command::progress);
+    }
+  });
+  return true;
+}
 
-  for (int i = 0; i < (int)points.size(); ++i)
+void JointTrajectoryDownloader::trajectoryStop()
+{
+  std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+  if (download_)
   {
-    RCLCPP_DEBUG(rclcpp::get_logger("joint_trajectory_downloader"), "Sending joints trajectory point[%d]", i);
-
-    points[i].toTopic(msg);
-    bool ptRslt = this->connection_->sendMsg(msg);
-    if (ptRslt)
-      RCLCPP_DEBUG(rclcpp::get_logger("joint_trajectory_downloader"), "Point[%d] sent to controller", i);
-    else
-      RCLCPP_WARN(rclcpp::get_logger("joint_trajectory_downloader"), "Failed sent joint point, skipping point");
-
-    rslt &= ptRslt;
+    download_->cancel();
   }
-
-  return rslt;
+  queue_.clear();
+  JointTrajectoryInterface::trajectoryStop();
 }
 
 } //joint_trajectory_downloader
 } //industrial_robot_client
-

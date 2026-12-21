@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>industrial_consumer</name>
+  <version>0.0.1</version>
+  <description>Check exported ROS-Industrial CMake targets in a separate workspace.</description>
+  <maintainer email="g.a.vanderhoorn@tudelft.nl">G.A. vd. Hoorn</maintainer>
+  <license>BSD</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>industrial_robot_client</depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>rosidl_runtime_py</test_depend>
+  <test_depend>rclpy</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

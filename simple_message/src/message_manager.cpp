@@ -199,7 +199,16 @@ void MessageManager::spin()
 
     // Throttle loop speed if waiting for a re-connection
     if (!this->getConnection()->isConnected())
+    {
+#if defined(SIMPLE_MESSAGE_USE_ROS) || defined(ROS)
+      if (rclcpp::ok())
+      {
+        rclcpp::sleep_for(std::chrono::seconds(5));
+      }
+#else
       mySleep(5);
+#endif
+    }
   }
 }
 
@@ -231,6 +240,7 @@ bool MessageManager::add(MessageHandler * handler, bool allow_replace)
     else if (allow_replace)
     {
       this->handlers_[idx] = handler;
+    rtn = true;
     }
     else
     {

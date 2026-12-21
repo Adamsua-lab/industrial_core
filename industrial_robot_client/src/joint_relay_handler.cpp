@@ -30,7 +30,7 @@
 */ 
 
 #include <algorithm>
-
+#include <cmath>
 #include "industrial_robot_client/joint_relay_handler.h"
 #include "simple_message/log_wrapper.h"
 
@@ -64,6 +64,12 @@ bool JointRelayHandler::internalCB(SimpleMessage& in)
   if (!joint_msg.init(in))
   {
     LOG_ERROR("Failed to initialize joint message");
+    if (in.getCommType() == CommTypes::SERVICE_REQUEST)
+    {
+      SimpleMessage reply;
+      reply.init(in.getMessageType(), CommTypes::SERVICE_REPLY, ReplyTypes::FAILURE);
+      getConnection()->sendMsg(reply);
+    }
     return false;
   }
 
@@ -85,7 +91,7 @@ bool JointRelayHandler::internalCB(JointMessage& in)
     rtn = false;
 
   // Reply back to the controller if the sender requested it.
-  if (CommTypes::SERVICE_REQUEST == in.getMessageType())
+  if (CommTypes::SERVICE_REQUEST == in.getCommType())
   {
     SimpleMessage reply;
     in.toReply(reply, rtn ? ReplyTypes::SUCCESS : ReplyTypes::FAILURE);
@@ -108,12 +114,12 @@ bool JointRelayHandler::create_messages(JointMessage& msg_in,
     if (msg_in.getJoints().getJoint(i, value))
       all_joint_pos[i] = value;
     else
-      LOG_ERROR("Failed to parse #%d value from JointMessage", i);
+      return false;
   }
 
   // apply transform to joint positions, if required
   std::vector<double> xform_joint_pos;
-  if (!transform(all_joint_pos, &xform_joint_pos))
+  if (!transform(all_joint_pos, &xform_joint_pos) || xform_joint_pos.size() != all_joint_names_.size())
   {
     LOG_ERROR("Failed to transform joint positions");
     return false;
@@ -125,6 +131,13 @@ bool JointRelayHandler::create_messages(JointMessage& msg_in,
   if (!select(xform_joint_pos, all_joint_names_, &pub_joint_pos, &pub_joint_names))
   {
     LOG_ERROR("Failed to select joints for publishing");
+    return false;
+  }
+
+  if (pub_joint_pos.empty() || pub_joint_pos.size() != pub_joint_names.size() ||
+      !std::all_of(pub_joint_pos.begin(), pub_joint_pos.end(), [](double value) { return std::isfinite(value); }))
+  {
+    LOG_ERROR("Invalid selected joint positions");
     return false;
   }
 

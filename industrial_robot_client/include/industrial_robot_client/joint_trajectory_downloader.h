@@ -53,6 +53,14 @@ public:
 
   bool send_to_robot(const std::vector<JointTrajPtMessage>& messages);
 
+protected:
+  void trajectoryStop() override;
+
+private:
+  // Yield between tracked TOPIC frames so STOP can discard the unsent suffix.
+  rclcpp::TimerBase::SharedPtr download_;
+  std::vector<JointTrajPtMessage> queue_;
+  size_t next_ = 0;
 };
 
 } //joint_trajectory_downloader

@@ -66,7 +66,7 @@ bool JointData::setJoint(shared_int index, shared_real value)
 {
   bool rtn = false;
 
-  if (index < this->getMaxNumJoints())
+  if (index >= 0 && index < this->getMaxNumJoints())
   {
     this->joints_[index] = value;
     rtn = true;
@@ -83,7 +83,7 @@ bool JointData::getJoint(shared_int index, shared_real & value) const
 {
   bool rtn = false;
 
-  if (index < this->getMaxNumJoints())
+  if (index >= 0 && index < this->getMaxNumJoints())
   {
     value = this->joints_[index];
     rtn = true;

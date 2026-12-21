@@ -66,6 +66,7 @@ bool JointMessage::init(industrial::simple_message::SimpleMessage & msg)
 {
   bool rtn = false;
   ByteArray data = msg.getData();
+  setCommType(msg.getCommType());
 
   this->setMessageType(StandardMsgTypes::JOINT_POSITION);
 

@@ -42,7 +42,8 @@ from rclpy.node import Node
 
 # Publish
 from sensor_msgs.msg import JointState
-from control_msgs.msg import FollowJointTrajectoryFeedback
+from control_msgs.action import FollowJointTrajectory
+FollowJointTrajectoryFeedback = FollowJointTrajectory.Feedback
 from industrial_msgs.msg import RobotStatus
 
 # Subscribe
@@ -78,6 +79,8 @@ class MotionControllerSimulator():
 
         self.sig_shutdown = False
         self.sig_stop = False
+        self.active = False
+        self.generation = 0
 
         self.motion_thread = threading.Thread(target=self._motion_worker)
         self.motion_thread.daemon = True
@@ -91,7 +94,8 @@ class MotionControllerSimulator():
             return self.joint_positions[:]
 
     def is_in_motion(self):
-        return not self.motion_buffer.empty()
+        with self.lock:
+            return self.active or not self.motion_buffer.empty()
 
     def shutdown(self):
         self.sig_shutdown = True
@@ -102,6 +106,7 @@ class MotionControllerSimulator():
         with self.lock:
             self._clear_buffer()
             self.sig_stop = True
+            self.generation += 1
 
     def interpolate(self, last_pt, current_pt, alpha):
         intermediate_pt = JointTrajectoryPoint()
@@ -143,53 +148,36 @@ class MotionControllerSimulator():
                 self.sig_stop = False
 
     def _motion_worker(self):
-        self.node.get_logger().debug('Starting motion worker in motion controller simulator')
-        last_goal_point = JointTrajectoryPoint()
-
-        with self.lock:
-            last_goal_point.positions = self.joint_positions[:]
-
-        update_duration_sec = 1. / self.update_rate if self.update_rate != 0. else 0.0
-
+        previous_time = 0.0
         while not self.sig_shutdown:
-            try:
-                current_goal_point = self.motion_buffer.get()
-
-                current_start_sec = Duration.from_msg(current_goal_point.time_from_start).nanoseconds / 1e9
-                last_start_sec = Duration.from_msg(last_goal_point.time_from_start).nanoseconds / 1e9
-
-                # If the current time from start is less than the last, then it's a new trajectory
-                if current_start_sec < last_start_sec:
-                    move_duration_sec = current_start_sec
-                # Else it's an existing trajectory and subtract the two
-                else:
-                    move_duration_sec = current_start_sec - last_start_sec
-                    if self.update_rate > 0:
-                        starting_goal_point = copy.deepcopy(last_goal_point)
-                        full_duration = move_duration_sec
-                        while update_duration_sec < move_duration_sec:
-                            if not starting_goal_point.velocities or not current_goal_point.velocities:
-                                intermediate_goal_point = self.interpolate(
-                                    last_goal_point, current_goal_point,
-                                    update_duration_sec / move_duration_sec)
-                            else:
-                                intermediate_goal_point = self.accelerate(
-                                    starting_goal_point, current_goal_point,
-                                    full_duration - move_duration_sec + update_duration_sec,
-                                    full_duration)
-                            self._move_to(intermediate_goal_point, update_duration_sec)
-                            last_goal_point = copy.deepcopy(intermediate_goal_point)
-                            intermediate_start_sec = Duration.from_msg(
-                                intermediate_goal_point.time_from_start).nanoseconds / 1e9
-                            move_duration_sec = current_start_sec - intermediate_start_sec
-
-                self._move_to(current_goal_point, move_duration_sec)
-                last_goal_point = copy.deepcopy(current_goal_point)
-
-            except Exception as e:
-                self.node.get_logger().error('Unexpected exception: %s' % e)
-
-        self.node.get_logger().debug('Shutting down motion controller')
+            with self.lock:
+                try:
+                    point = self.motion_buffer.get_nowait()
+                except queue.Empty:
+                    point = None
+                if point is not None:
+                    self.active = True
+                    token = self.generation
+                    start_positions = self.joint_positions[:]
+            if point is None:
+                time.sleep(0.005)
+                continue
+            target_time = Duration.from_msg(point.time_from_start).nanoseconds / 1e9
+            duration = max(0.0, target_time - previous_time) if target_time >= previous_time else max(0.0, target_time)
+            begin = time.monotonic()
+            while not self.sig_shutdown:
+                with self.lock:
+                    if token != self.generation:
+                        previous_time = 0.0
+                        break
+                    alpha = min(1.0, (time.monotonic() - begin) / duration) if duration else 1.0
+                    self.joint_positions = [a + alpha*(b-a) for a,b in zip(start_positions,point.positions)]
+                    if alpha >= 1.0:
+                        previous_time = target_time
+                        break
+                time.sleep(1.0 / self.update_rate if self.update_rate > 0 else 0.01)
+            with self.lock:
+                self.active = False
 
 
 class IndustrialRobotSimulatorNode(Node):
@@ -314,6 +302,9 @@ class IndustrialRobotSimulatorNode(Node):
             self.get_logger().debug(
                 'Received trajectory with %s points, executing callback' % str(len(msg_in.points)))
 
+            if not msg_in.points:
+                self.motion_ctrl.stop()
+                return
             if self.motion_ctrl.is_in_motion():
                 if len(msg_in.points) > 0:
                     self.get_logger().error(
@@ -374,7 +365,8 @@ class IndustrialRobotSimulatorNode(Node):
                         sw_version=irs_version)
                 ])
         else:
-            robot_info = robot_info_param
+            import json
+            robot_info = json.loads(robot_info_param)
 
         resp = GetRobotInfo.Response()
         resp.controller = DeviceInfo(**robot_info['controller'])

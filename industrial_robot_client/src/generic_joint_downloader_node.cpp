@@ -41,7 +41,7 @@ int main(int argc, char** argv)
 
   // launch the default JointTrajectoryDownloader connection/handlers
   JointTrajectoryDownloader motionInterface;
-  motionInterface.init();
+  if (!motionInterface.init()) { rclcpp::shutdown(); return 1; }
   motionInterface.run();
 
   rclcpp::shutdown();

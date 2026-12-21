@@ -1,0 +1,6 @@
+wire layout, roundtrip, short send, receive bounds: PASS
+wire layout, roundtrip, short send, receive bounds: PASS
+wire layout, roundtrip, short send, receive bounds: PASS
+Python syntax and package XML: PASS
+All simple_message translation units compiled standalone C++17: PASS
+ROS 2 build and runtime: NOT RUN (ROS 2 unavailable)

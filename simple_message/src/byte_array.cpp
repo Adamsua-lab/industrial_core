@@ -85,14 +85,7 @@ bool ByteArray::init(const char* buffer, const shared_int byte_size)
 
 void ByteArray::copyFrom(ByteArray & buffer)
 {
-  if (buffer.getBufferSize() != 0)
-  {
-    this->buffer_ = buffer.buffer_;
-  }
-  else
-  {
-    LOG_WARN("Byte array copy not performed, buffer to copy is empty");
-  }
+  this->buffer_ = buffer.buffer_;
 }
 
 void ByteArray::copyTo(std::vector<char> &out)

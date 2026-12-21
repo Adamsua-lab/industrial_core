@@ -1,3 +1,7 @@
+#include "trajectory_command.h"
+#include <set>
+#include <cmath>
+#include <stdexcept>
 /*
  * Software License Agreement (BSD License)
  *
@@ -40,27 +44,35 @@ namespace industrial_robot_client
 namespace joint_trajectory_action
 {
 
-const double JointTrajectoryAction::WATCHDOG_PERIOD_ = 1.0;
-const double JointTrajectoryAction::DEFAULT_GOAL_THRESHOLD_ = 0.01;
+using namespace std::chrono_literals;
+using Result = control_msgs::action::FollowJointTrajectory::Result;
+using TriState = industrial_msgs::msg::TriState;
 
-JointTrajectoryAction::JointTrajectoryAction() :
-    has_active_goal_(false), controller_alive_(false), has_moved_once_(false),
-    name_("joint_trajectory_action")
+JointTrajectoryAction::JointTrajectoryAction()
 {
   node_ = rclcpp::Node::make_shared("joint_trajectory_action");
 
-  node_->declare_parameter("constraints/goal_threshold", DEFAULT_GOAL_THRESHOLD_);
-  goal_threshold_ = node_->get_parameter("constraints/goal_threshold").as_double();
+  goal_threshold_ = node_->declare_parameter("constraints/goal_threshold", 0.01);
+  execution_timeout_ = node_->declare_parameter("execution_timeout", 0.0);
+  if (!std::isfinite(execution_timeout_) || execution_timeout_ < 0 || !std::isfinite(goal_threshold_))
+  {
+    throw std::invalid_argument("Invalid execution timeout or goal threshold");
+  }
+  industrial_utils::param::getJointVelocityLimits(node_, "robot_description", velocity_limits_);
 
   if (!industrial_utils::param::getJointNames(node_, "controller_joint_names", "robot_description", joint_names_))
-    RCLCPP_ERROR(node_->get_logger(), "Failed to initialize joint_names.");
+    throw std::runtime_error("Failed to initialize controller_joint_names or robot_description");
 
   // The controller joint names parameter includes empty joint names for those joints not supported
   // by the controller.  These are removed since the trajectory action should ignore these.
-  std::remove(joint_names_.begin(), joint_names_.end(), std::string());
+  joint_names_.erase(std::remove(joint_names_.begin(), joint_names_.end(), std::string()), joint_names_.end());
+  if (joint_names_.empty() || std::set<std::string>(joint_names_.begin(),joint_names_.end()).size()!=joint_names_.size())
+    throw std::runtime_error("Invalid controller joint list");
   RCLCPP_INFO(node_->get_logger(), "Filtered joint names to %zu joints", joint_names_.size());
 
-  pub_trajectory_command_ = node_->create_publisher<trajectory_msgs::msg::JointTrajectory>("joint_path_command", 1);
+  pub_trajectory_command_ = node_->create_publisher<trajectory_msgs::msg::JointTrajectory>(command::requests, 10);
+  events_ = node_->create_subscription<std_msgs::msg::String>(
+    command::events, 32, std::bind(&JointTrajectoryAction::transferEvent, this, std::placeholders::_1));
   sub_trajectory_state_ = node_->create_subscription<control_msgs::action::FollowJointTrajectory::Feedback>(
     "feedback_states", 1,
     std::bind(&JointTrajectoryAction::controllerStateCB, this, std::placeholders::_1));
@@ -76,75 +88,55 @@ JointTrajectoryAction::JointTrajectoryAction() :
     std::bind(&JointTrajectoryAction::acceptedCB, this, std::placeholders::_1));
 
   watchdog_timer_ = node_->create_wall_timer(
-    std::chrono::duration<double>(WATCHDOG_PERIOD_),
+    25ms,
     std::bind(&JointTrajectoryAction::watchdog, this));
 }
 
 JointTrajectoryAction::~JointTrajectoryAction()
 {
+  // Goal handles hold weak server callbacks. Do not publish into a closed context.
+  action_server_.reset();
 }
 
-void JointTrajectoryAction::robotStatusCB(const industrial_msgs::msg::RobotStatus::SharedPtr msg)
+std::string JointTrajectoryAction::fault() const
 {
-  last_robot_status_ = msg; //caching robot status for later use.
-  has_moved_once_ = has_moved_once_ ? true : (last_robot_status_->in_motion.val == industrial_msgs::msg::TriState::TRUE);
-}
-
-void JointTrajectoryAction::watchdog()
-{
-  // Some debug logging
-  if (!last_trajectory_state_)
+  const auto now = Clock::now();
+  if (last_robot_status_)
   {
-    RCLCPP_DEBUG(node_->get_logger(), "Waiting for subscription to joint trajectory state");
+    if (last_robot_status_->e_stopped.val == TriState::TRUE)
+    {
+      return "Emergency stop active";
+    }
+    if (last_robot_status_->in_error.val == TriState::TRUE)
+    {
+      return "Controller in error";
+    }
+    if (now - status_received_ > 2s)
+    {
+      return "Stale robot status";
+    }
   }
-
-  RCLCPP_WARN(node_->get_logger(), "Trajectory state not received for %f seconds", WATCHDOG_PERIOD_);
-  controller_alive_ = false;
-
-  // Aborts the active goal if the controller does not appear to be active.
-  if (has_active_goal_)
+  if (!last_trajectory_state_ || now - feedback_received_ > 1s)
   {
-    // last_trajectory_state_ is null if the subscriber never makes a connection
-    if (!last_trajectory_state_)
-    {
-      RCLCPP_WARN(node_->get_logger(), "Aborting goal because we have never heard a controller state message.");
-    }
-    else
-    {
-      RCLCPP_WARN(node_->get_logger(),
-          "Aborting goal because we haven't heard from the controller in %f seconds", WATCHDOG_PERIOD_);
-    }
-
-    abortGoal();
+    return "Missing valid feedback";
   }
+  if (inhibited_ || pub_trajectory_command_->get_subscription_count() != 1 || events_->get_publisher_count() != 1)
+  {
+    return "Motion interface unavailable, ambiguous or inhibited";
+  }
+  return {};
 }
 
 rclcpp_action::GoalResponse JointTrajectoryAction::goalCB(
-  const rclcpp_action::GoalUUID & uuid,
-  std::shared_ptr<const control_msgs::action::FollowJointTrajectory::Goal> goal)
+  const rclcpp_action::GoalUUID &, std::shared_ptr<const Action::Goal> goal)
 {
-  (void)uuid;
-  RCLCPP_INFO(node_->get_logger(), "Received new goal");
-
-  // reject all goals as long as we haven't heard from the remote controller
-  if (!controller_alive_)
+  const auto problem = fault();
+  if (stopping() || !problem.empty() || !command::valid(goal->trajectory, joint_names_, velocity_limits_))
   {
-    RCLCPP_ERROR(node_->get_logger(), "Joint trajectory action rejected: waiting for (initial) feedback from controller");
+    RCLCPP_WARN(node_->get_logger(), "Rejecting goal: %s", stopping() ? "STOP pending" :
+                (problem.empty() ? "invalid trajectory" : problem.c_str()));
     return rclcpp_action::GoalResponse::REJECT;
   }
-
-  if (goal->trajectory.points.empty())
-  {
-    RCLCPP_ERROR(node_->get_logger(), "Joint trajectory action failed on empty trajectory");
-    return rclcpp_action::GoalResponse::REJECT;
-  }
-
-  if (!industrial_utils::isSimilar(joint_names_, goal->trajectory.joint_names))
-  {
-    RCLCPP_ERROR(node_->get_logger(), "Joint trajectory action failing on invalid joints");
-    return rclcpp_action::GoalResponse::REJECT;
-  }
-
   // Adding some informational log messages to indicate unsupported goal constraints
   if (rclcpp::Duration(goal->goal_time_tolerance).seconds() > 0.0)
   {
@@ -153,7 +145,7 @@ rclcpp_action::GoalResponse JointTrajectoryAction::goalCB(
   if (!goal->goal_tolerance.empty())
   {
     RCLCPP_WARN(node_->get_logger(),
-        "Ignoring goal tolerance in action, using paramater tolerance of %f instead", goal_threshold_);
+        "Ignoring goal tolerance in action, using parameter tolerance of %f instead", goal_threshold_);
   }
   if (!goal->path_tolerance.empty())
   {
@@ -163,159 +155,274 @@ rclcpp_action::GoalResponse JointTrajectoryAction::goalCB(
   return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
 }
 
-rclcpp_action::CancelResponse JointTrajectoryAction::cancelCB(
-  std::shared_ptr<rclcpp_action::ServerGoalHandle<control_msgs::action::FollowJointTrajectory>> gh)
+rclcpp_action::CancelResponse JointTrajectoryAction::cancelCB(Handle gh)
 {
-  RCLCPP_DEBUG(node_->get_logger(), "Received action cancel request");
-  if (active_goal_ == gh)
+  if (gh == pending_)
   {
-    // Stops the controller.
-    trajectory_msgs::msg::JointTrajectory empty;
-    empty.joint_names = joint_names_;
-    pub_trajectory_command_->publish(empty);
-
-    // Marks the current goal as canceled.
-    active_goal_->canceled(std::make_shared<control_msgs::action::FollowJointTrajectory::Result>());
-    has_active_goal_ = false;
+    // CANCELING becomes visible only after this callback returns.
+    return rclcpp_action::CancelResponse::ACCEPT;
   }
-  else
+  if (gh != active_goal_ || stopping())
   {
-    RCLCPP_WARN(node_->get_logger(), "Active goal and goal cancel do not match, ignoring cancel request");
+    return rclcpp_action::CancelResponse::REJECT;
   }
+  stop(Result::SUCCESSFUL, "Client canceled");
   return rclcpp_action::CancelResponse::ACCEPT;
 }
 
-void JointTrajectoryAction::acceptedCB(
-  std::shared_ptr<rclcpp_action::ServerGoalHandle<control_msgs::action::FollowJointTrajectory>> gh)
+void JointTrajectoryAction::acceptedCB(Handle gh)
 {
-  // Cancels the currently active goal.
-  if (has_active_goal_)
+  if (active_goal_)
   {
-    RCLCPP_WARN(node_->get_logger(), "Received new goal, canceling current goal");
-    abortGoal();
+    pending_ = gh;
+    stop(Result::PATH_TOLERANCE_VIOLATED, "Preempted by another goal");
+    return;
   }
+  start(gh);
+}
 
-  active_goal_ = gh;
-  has_active_goal_ = true;
-  time_to_check_ = node_->now() +
-      rclcpp::Duration::from_seconds(
-        active_goal_->get_goal()->trajectory.points.back().time_from_start.sec / 2.0);
+void JointTrajectoryAction::start(Handle goal)
+{
+  active_goal_ = goal;
+  id_ = rclcpp_action::to_string(goal->get_goal_id());
+  auto traj = goal->get_goal()->trajectory;
+  traj.header.frame_id = id_;
+  initial_state_ = last_trajectory_state_;
+  requires_motion_ = std::any_of(traj.points.begin(), traj.points.end(), [&](const auto &point) {
+    return !utils::isWithinRange(initial_state_->joint_names, initial_state_->actual.positions,
+                                 traj.joint_names, point.positions, goal_threshold_);
+  });
   has_moved_once_ = false;
-
-  RCLCPP_INFO(node_->get_logger(), "Publishing trajectory");
-
-  current_traj_ = active_goal_->get_goal()->trajectory;
-  pub_trajectory_command_->publish(current_traj_);
+  phase_ = Phase::AwaitingAcceptance;
+  started_ = progress_ = Clock::now();
+  pub_trajectory_command_->publish(traj);
 }
 
-void JointTrajectoryAction::controllerStateCB(const control_msgs::action::FollowJointTrajectory::Feedback::SharedPtr msg)
+void JointTrajectoryAction::stop(int code, const std::string &reason)
 {
-  RCLCPP_DEBUG(node_->get_logger(), "Checking controller state feedback");
-
-  last_trajectory_state_ = msg;
-  controller_alive_ = true;
-
-  watchdog_timer_->reset();
-
-  if (!has_active_goal_)
+  if (!active_goal_ || stopping())
   {
-    //RCLCPP_DEBUG(node_->get_logger(), "No active goal, ignoring feedback");
     return;
   }
-  if (current_traj_.points.empty())
-  {
-    RCLCPP_INFO(node_->get_logger(), "Current trajectory is empty, ignoring feedback");
-    return;
-  }
-
-  if (!industrial_utils::isSimilar(joint_names_, msg->joint_names))
-  {
-    RCLCPP_ERROR(node_->get_logger(), "Joint names from the controller don't match our joint names.");
-    return;
-  }
-
-  if (!has_moved_once_ && (node_->now() < time_to_check_))
-  {
-    RCLCPP_INFO(node_->get_logger(), "Waiting to check for goal completion until halfway through trajectory");
-    return;
-  }
-
-  // Checking for goal constraints
-  // Checks that we have ended inside the goal constraints and has motion stopped
-
-  RCLCPP_DEBUG(node_->get_logger(), "Checking goal constraints");
-  if (withinGoalConstraints(last_trajectory_state_, current_traj_))
-  {
-    if (last_robot_status_)
-    {
-      // Additional check for motion stoppage since the controller goal may still
-      // be moving.  The current robot driver calls a motion stop if it receives
-      // a new trajectory while it is still moving.  If the driver is not publishing
-      // the motion state (i.e. old driver), this will still work, but it warns you.
-      if (last_robot_status_->in_motion.val == industrial_msgs::msg::TriState::FALSE)
-      {
-        RCLCPP_INFO(node_->get_logger(), "Inside goal constraints - stopped moving-  return success for action");
-        active_goal_->succeed(std::make_shared<control_msgs::action::FollowJointTrajectory::Result>());
-        has_active_goal_ = false;
-      }
-      else if (last_robot_status_->in_motion.val == industrial_msgs::msg::TriState::UNKNOWN)
-      {
-        RCLCPP_INFO(node_->get_logger(), "Inside goal constraints, return success for action");
-        RCLCPP_WARN(node_->get_logger(), "Robot status in motion unknown, the robot driver node and controller code should be updated");
-        active_goal_->succeed(std::make_shared<control_msgs::action::FollowJointTrajectory::Result>());
-        has_active_goal_ = false;
-      }
-      else
-      {
-        RCLCPP_DEBUG(node_->get_logger(), "Within goal constraints but robot is still moving");
-      }
-    }
-    else
-    {
-      RCLCPP_INFO(node_->get_logger(), "Inside goal constraints, return success for action");
-      RCLCPP_WARN(node_->get_logger(), "Robot status is not being published the robot driver node and controller code should be updated");
-      active_goal_->succeed(std::make_shared<control_msgs::action::FollowJointTrajectory::Result>());
-      has_active_goal_ = false;
-    }
-  }
+  phase_ = Phase::Stopping;
+  stop_requested_ = Clock::now();
+  error_code_ = code;
+  reason_ = reason;
+  trajectory_msgs::msg::JointTrajectory request;
+  request.header.frame_id = command::stop + id_;
+  pub_trajectory_command_->publish(request);
 }
 
-void JointTrajectoryAction::abortGoal()
+void JointTrajectoryAction::finish(int code, const std::string &reason, bool confirmed)
 {
-  // Stops the controller.
-  trajectory_msgs::msg::JointTrajectory empty;
-  pub_trajectory_command_->publish(empty);
-
-  // Marks the current goal as aborted.
-  active_goal_->abort(std::make_shared<control_msgs::action::FollowJointTrajectory::Result>());
-  has_active_goal_ = false;
-}
-
-bool JointTrajectoryAction::withinGoalConstraints(const control_msgs::action::FollowJointTrajectory::Feedback::SharedPtr &msg,
-                                                  const trajectory_msgs::msg::JointTrajectory & traj)
-{
-  bool rtn = false;
-  if (traj.points.empty())
+  inhibited_ = !confirmed;
+  if (confirmed)
   {
-    RCLCPP_WARN(node_->get_logger(), "Empty joint trajectory passed to check goal constraints, return false");
-    rtn = false;
+    trajectory_msgs::msg::JointTrajectory release;
+    release.header.frame_id = command::release + id_;
+    pub_trajectory_command_->publish(release);
+  }
+
+  auto result = std::make_shared<Result>();
+  result->error_code = code;
+  result->error_string = reason;
+  if (active_goal_->is_canceling())
+  {
+    active_goal_->canceled(result);
+  }
+  else if (code == Result::SUCCESSFUL)
+  {
+    active_goal_->succeed(result);
   }
   else
   {
-    int last_point = traj.points.size() - 1;
-
-    if (industrial_robot_client::utils::isWithinRange(last_trajectory_state_->joint_names,
-                                                      last_trajectory_state_->actual.positions, traj.joint_names,
-                                                      traj.points[last_point].positions, goal_threshold_))
+    active_goal_->abort(result);
+  }
+  active_goal_.reset();
+  phase_ = Phase::AwaitingAcceptance;
+  if (pending_)
+  {
+    auto next = std::move(pending_);
+    if (next->is_canceling())
     {
-      rtn = true;
+      next->canceled(std::make_shared<Result>());
+    }
+    else if (const auto problem = fault(); !problem.empty())
+    {
+      auto failure = std::make_shared<Result>();
+      failure->error_code = Result::PATH_TOLERANCE_VIOLATED;
+      failure->error_string = "Replacement blocked: " + problem;
+      next->abort(failure);
     }
     else
     {
-      rtn = false;
+      start(next);
     }
   }
-  return rtn;
+}
+
+void JointTrajectoryAction::transferEvent(std_msgs::msg::String::SharedPtr event)
+{
+  if (!active_goal_)
+  {
+    return;
+  }
+  const auto &data = event->data;
+  if (stopping())
+  {
+    if (phase_ == Phase::Stopping && data == command::stopped + id_)
+    {
+      phase_ = Phase::AwaitingRest;
+    }
+    else if (data == command::stop_failed + id_)
+    {
+      finish(Result::PATH_TOLERANCE_VIOLATED, reason_ + ": STOP failed or unconfirmed", false);
+    }
+    return;
+  }
+  if (phase_ == Phase::Confirming && data == command::confirmed + id_)
+  {
+    watchdog();
+    if (phase_ == Phase::Confirming)
+    {
+      if (atTarget())
+      {
+        finish(Result::SUCCESSFUL, "");
+      }
+      else
+      {
+        phase_ = Phase::Executing;
+      }
+    }
+  }
+  else if (data == command::failed + id_)
+  {
+    stop(Result::PATH_TOLERANCE_VIOLATED, "Trajectory transfer failed or interrupted");
+  }
+  else if (phase_ == Phase::AwaitingAcceptance && data == command::rejected + id_)
+  {
+    finish(Result::INVALID_GOAL, "Motion interface rejected trajectory");
+  }
+  else if (phase_ == Phase::AwaitingAcceptance && data == command::accepted + id_)
+  {
+    phase_ = Phase::Sending;
+    progress_ = Clock::now();
+  }
+  else if (phase_ == Phase::Sending && data == command::progress + id_)
+  {
+    progress_ = Clock::now();
+  }
+  else if (phase_ == Phase::Sending && data == command::sent + id_)
+  {
+    phase_ = Phase::Executing;
+    progress_ = Clock::now();
+  }
+}
+
+void JointTrajectoryAction::watchdog()
+{
+  if (!active_goal_)
+  {
+    if (!announced_ready_ && fault().empty())
+    {
+      RCLCPP_INFO(node_->get_logger(), "Initial feedback and motion channel ready");
+      announced_ready_ = true;
+    }
+    return;
+  }
+  const auto now = Clock::now();
+  if (stopping())
+  {
+    if (now - stop_requested_ >= 4s)
+    {
+      finish(Result::PATH_TOLERANCE_VIOLATED, reason_ +
+             (phase_ == Phase::Stopping ? ": STOP response timeout" : ": STOP acknowledged, rest unconfirmed"), false);
+    }
+    return;
+  }
+  const auto problem = fault();
+  if (!problem.empty())
+  {
+    stop(Result::PATH_TOLERANCE_VIOLATED, problem);
+  }
+  else if (execution_timeout_ > 0 && now - started_ >= std::chrono::duration<double>(execution_timeout_))
+  {
+    stop(Result::GOAL_TOLERANCE_VIOLATED, "Execution timeout");
+  }
+  else if (phase_ != Phase::Executing && now - progress_ > 3s)
+  {
+    stop(Result::PATH_TOLERANCE_VIOLATED, "Motion transfer timeout");
+  }
+}
+
+void JointTrajectoryAction::robotStatusCB(industrial_msgs::msg::RobotStatus::SharedPtr msg)
+{
+  status_received_ = Clock::now();
+  last_robot_status_ = msg;
+  if (phase_ == Phase::AwaitingRest && msg->in_motion.val == TriState::FALSE)
+  {
+    finish(error_code_, reason_);
+    return;
+  }
+  if (active_goal_ && !stopping())
+  {
+    watchdog();
+  }
+}
+
+void JointTrajectoryAction::controllerStateCB(Action::Feedback::SharedPtr msg)
+{
+  const auto &positions = msg->actual.positions;
+  if (!industrial_utils::isSimilar(joint_names_, msg->joint_names) || positions.size() != joint_names_.size() ||
+      !std::all_of(positions.begin(), positions.end(), [](double v) { return std::isfinite(v); }))
+  {
+    return;
+  }
+  last_trajectory_state_ = msg;
+  feedback_received_ = Clock::now();
+  watchdog();
+  if (!active_goal_ || stopping())
+  {
+    return;
+  }
+  active_goal_->publish_feedback(msg);
+  if (phase_ == Phase::AwaitingAcceptance)
+  {
+    return;
+  }
+  if (requires_motion_ && !has_moved_once_ &&
+      !utils::isWithinRange(initial_state_->joint_names, initial_state_->actual.positions,
+                            msg->joint_names, positions, goal_threshold_))
+  {
+    has_moved_once_ = true;
+  }
+  const auto &traj = active_goal_->get_goal()->trajectory;
+  const auto &target = traj.points.back();
+  if (phase_ != Phase::Executing || (requires_motion_ && !has_moved_once_) ||
+      feedback_received_ - started_ < std::chrono::nanoseconds(rclcpp::Duration(target.time_from_start).nanoseconds()))
+  {
+    return;
+  }
+  if (last_robot_status_ && status_received_ < progress_)
+  {
+    return;
+  }
+  if (atTarget())
+  {
+    phase_ = Phase::Confirming;
+    progress_ = Clock::now();
+    trajectory_msgs::msg::JointTrajectory check;
+    check.header.frame_id = command::check + id_;
+    pub_trajectory_command_->publish(check);
+  }
+}
+
+bool JointTrajectoryAction::atTarget() const
+{
+  const auto &traj = active_goal_->get_goal()->trajectory;
+  return (!last_robot_status_ || last_robot_status_->in_motion.val != TriState::TRUE) &&
+         utils::isWithinRange(last_trajectory_state_->joint_names, last_trajectory_state_->actual.positions,
+                              traj.joint_names, traj.points.back().positions, goal_threshold_);
 }
 
 } //joint_trajectory_action

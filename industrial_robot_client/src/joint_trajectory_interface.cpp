@@ -1,3 +1,6 @@
+#include <limits>
+#include "trajectory_command.h"
+#include <cmath>
 /*
  * Software License Agreement (BSD License)
  *
@@ -56,7 +59,7 @@ bool JointTrajectoryInterface::init(std::string default_ip, int default_port)
 {
   node_ = rclcpp::Node::make_shared("joint_trajectory_interface");
   std::string ip;
-  int port;
+  int64_t port;
 
   // override IP/port with ROS params, if available
   node_->declare_parameter("robot_ip_address", default_ip);
@@ -70,16 +73,16 @@ bool JointTrajectoryInterface::init(std::string default_ip, int default_port)
     RCLCPP_ERROR(node_->get_logger(), "No valid robot IP address found.  Please set ROS 'robot_ip_address' param");
     return false;
   }
-  if (port <= 0)
+  if (port <= 0 || port > 65535)
   {
     RCLCPP_ERROR(node_->get_logger(), "No valid robot IP port found.  Please set ROS 'port' param");
     return false;
   }
 
-  char* ip_addr = strdup(ip.c_str());  // connection.init() requires "char*", not "const char*"
-  RCLCPP_INFO(node_->get_logger(), "Joint Trajectory Interface connecting to IP address: '%s:%d'", ip_addr, port);
-  default_tcp_connection_.init(ip_addr, port);
-  free(ip_addr);
+  if (!default_tcp_connection_.init(ip.data(), port))
+  {
+    return false;
+  }
 
   return init(&default_tcp_connection_);
 }
@@ -101,6 +104,10 @@ bool JointTrajectoryInterface::init(SmplMsgConnection* connection)
 bool JointTrajectoryInterface::init(SmplMsgConnection* connection, const std::vector<std::string> &joint_names,
                                     const std::map<std::string, double> &velocity_limits)
 {
+  if (!connection)
+  {
+    return false;
+  }
   this->connection_ = connection;
   this->all_joint_names_ = joint_names;
   this->joint_vel_limits_ = velocity_limits;
@@ -120,10 +127,24 @@ bool JointTrajectoryInterface::init(SmplMsgConnection* connection, const std::ve
       industrial_msgs::srv::CmdJointTrajectory::Request::SharedPtr,
       industrial_msgs::srv::CmdJointTrajectory::Response::SharedPtr)>(
         &JointTrajectoryInterface::jointTrajectoryCB), this, std::placeholders::_1, std::placeholders::_2));
-  this->sub_joint_trajectory_ = this->node_->create_subscription<trajectory_msgs::msg::JointTrajectory>(
-    "joint_path_command", 0, std::bind(
-      static_cast<void(JointTrajectoryInterface::*)(const trajectory_msgs::msg::JointTrajectory::SharedPtr)>(
-        &JointTrajectoryInterface::jointTrajectoryCB), this, std::placeholders::_1));
+  events_ = node_->create_publisher<std_msgs::msg::String>(command::events, 32);
+  monitor_ = node_->create_wall_timer(std::chrono::milliseconds(100), [this] {
+    std::unique_lock<std::recursive_mutex> guard(command_mutex_, std::try_to_lock);
+    if (guard && transferred_ && connection_ == &default_tcp_connection_ && !default_tcp_connection_.isIdle())
+    {
+      discardSession();
+      report(command::failed);
+    }
+  });
+  tracked_commands_ = node_->create_subscription<trajectory_msgs::msg::JointTrajectory>(
+    command::requests, 10, std::bind(&JointTrajectoryInterface::trackedCommand, this, std::placeholders::_1));
+  sub_joint_trajectory_ = node_->create_subscription<trajectory_msgs::msg::JointTrajectory>(
+    "joint_path_command", 10, [this](trajectory_msgs::msg::JointTrajectory::SharedPtr msg) {
+      if (!dispatch(msg))
+      {
+        RCLCPP_ERROR(node_->get_logger(), "Trajectory command failed or busy");
+      }
+    });
   this->sub_cur_pos_ = this->node_->create_subscription<sensor_msgs::msg::JointState>(
     "joint_states", 1, std::bind(&JointTrajectoryInterface::jointStateCB, this, std::placeholders::_1));
 
@@ -132,21 +153,140 @@ bool JointTrajectoryInterface::init(SmplMsgConnection* connection, const std::ve
 
 JointTrajectoryInterface::~JointTrajectoryInterface()
 {
-  trajectoryStop();
+  if (connection_ && connection_->isConnected()) trajectoryStop();
   this->sub_joint_trajectory_.reset();
 }
 
 bool JointTrajectoryInterface::jointTrajectoryCB(industrial_msgs::srv::CmdJointTrajectory::Request::SharedPtr req,
                                                  industrial_msgs::srv::CmdJointTrajectory::Response::SharedPtr res)
 {
-  trajectory_msgs::msg::JointTrajectory::SharedPtr traj_ptr(new trajectory_msgs::msg::JointTrajectory);
-  *traj_ptr = req->trajectory;  // copy message data
-  this->jointTrajectoryCB(traj_ptr);
+  const bool ok = dispatch(std::make_shared<trajectory_msgs::msg::JointTrajectory>(req->trajectory));
+  res->code.val = ok ? industrial_msgs::msg::ServiceReturnCode::SUCCESS : industrial_msgs::msg::ServiceReturnCode::FAILURE;
+  return true;
+}
 
-  // no success/fail result from jointTrajectoryCB.  Assume success.
-  res->code.val = industrial_msgs::msg::ServiceReturnCode::SUCCESS;
+bool JointTrajectoryInterface::ensureConnection()
+{
+  if (connection_ == &default_tcp_connection_ && connection_->isConnected() && !default_tcp_connection_.isIdle())
+  {
+    discardSession();
+  }
+  return connection_ && !session_invalid_ && (connection_->isConnected() || connection_->makeConnect());
+}
 
-  return true;  // always return true.  To distinguish between call-failed and service-unavailable.
+void JointTrajectoryInterface::discardSession()
+{
+  connection_->invalidate();
+  session_invalid_ = connection_->isConnected();
+}
+
+void JointTrajectoryInterface::report(const std::string &event)
+{
+  if (!owner_.empty() && rclcpp::ok())
+  {
+    if (event == command::sent)
+    {
+      transferred_ = true;
+    }
+    else if (event == command::failed || event == command::stopped || event == command::stop_failed)
+    {
+      transferred_ = false;
+    }
+    std_msgs::msg::String result;
+    result.data = event + owner_;
+    events_->publish(result);
+  }
+}
+
+bool JointTrajectoryInterface::executeCommand(trajectory_msgs::msg::JointTrajectory::SharedPtr msg)
+{
+  last_command_success_ = false;
+  jointTrajectoryCB(msg);
+  return last_command_success_;
+}
+
+bool JointTrajectoryInterface::dispatch(trajectory_msgs::msg::JointTrajectory::SharedPtr msg)
+{
+  const bool stop = msg->points.empty();
+  stopping_ = stop;
+  std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+  if (!owner_.empty())
+  {
+    if (!stop)
+    {
+      return false;
+    }
+    report(command::failed);
+  }
+  const bool ok = executeCommand(msg);
+  stopping_ = false;
+  return ok;
+}
+
+void JointTrajectoryInterface::trackedCommand(trajectory_msgs::msg::JointTrajectory::SharedPtr msg)
+{
+  // All ROS entry points share the mutually exclusive default callback group.
+  const auto id = msg->header.frame_id;
+  if (id.empty())
+  {
+    return;
+  }
+  if (msg->points.empty())
+  {
+    if (id == command::release + owner_)
+    {
+      std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+      transferred_ = false;
+      owner_.clear();
+    }
+    else if (!owner_.empty() && id == command::check + owner_)
+    {
+      std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+      if (transferred_ && connection_->isConnected() &&
+          (connection_ != &default_tcp_connection_ || default_tcp_connection_.isIdle()))
+      {
+        report(command::confirmed);
+      }
+      else
+      {
+        discardSession();
+        report(command::failed);
+      }
+    }
+    else if (!owner_.empty() && id == command::stop + owner_)
+    {
+      stopping_ = true;
+      std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+      last_command_success_ = false;
+      trajectoryStop();
+      report(last_command_success_ ? command::stopped : command::stop_failed);
+      stopping_ = false;
+    }
+    return;
+  }
+
+  std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+  if (!owner_.empty())
+  {
+    std_msgs::msg::String result;
+    result.data = command::rejected + id;
+    events_->publish(result);
+    return;
+  }
+  owner_ = id;
+  msg->header.frame_id.clear();
+  asynchronous_ = false;
+  if (!executeCommand(msg))
+  {
+    report(command::rejected);
+    owner_.clear();
+    return;
+  }
+  report(command::accepted);
+  if (!asynchronous_)
+  {
+    report(command::sent);
+  }
 }
 
 void JointTrajectoryInterface::jointTrajectoryCB(const trajectory_msgs::msg::JointTrajectory::SharedPtr msg)
@@ -167,7 +307,7 @@ void JointTrajectoryInterface::jointTrajectoryCB(const trajectory_msgs::msg::Joi
     return;
 
   // send command messages to robot
-  send_to_robot(robot_msgs);
+  last_command_success_ = send_to_robot(robot_msgs);
 }
 
 bool JointTrajectoryInterface::trajectory_to_msgs(const trajectory_msgs::msg::JointTrajectory::SharedPtr& traj, std::vector<JointTrajPtMessage>* msgs)
@@ -178,6 +318,9 @@ bool JointTrajectoryInterface::trajectory_to_msgs(const trajectory_msgs::msg::Jo
   if (!is_valid(*traj))
     return false;
 
+  if (all_joint_names_.size() > static_cast<size_t>(industrial::joint_data::JointData().getMaxNumJoints())) return false;
+  msgs->reserve(traj->points.size());
+  last_time_ = 0.0;
   for (size_t i=0; i<traj->points.size(); ++i)
   {
     ros_JointTrajPt rbt_pt, xform_pt;
@@ -188,12 +331,20 @@ bool JointTrajectoryInterface::trajectory_to_msgs(const trajectory_msgs::msg::Jo
       return false;
 
     // transform point data (e.g. for joint-coupling)
-    if (!transform(rbt_pt, &xform_pt))
+    if (!transform(rbt_pt, &xform_pt) || xform_pt.positions.size() != all_joint_names_.size() ||
+        (!xform_pt.velocities.empty() && xform_pt.velocities.size() != all_joint_names_.size()) ||
+        !std::all_of(xform_pt.positions.begin(), xform_pt.positions.end(), [](double value) {
+          return std::isfinite(value) && std::abs(value) <= std::numeric_limits<industrial::shared_types::shared_real>::max();
+        }))
+    {
       return false;
+    }
 
     // reduce velocity to a single scalar, for robot command
-    if (!calc_speed(xform_pt, &vel, &duration))
+    if (!calc_speed(xform_pt, &vel, &duration) || !std::isfinite(vel) || !std::isfinite(duration))
+    {
       return false;
+    }
 
     JointTrajPtMessage msg = create_message(i, xform_pt.positions, vel, duration);
     msgs->push_back(msg);
@@ -205,11 +356,14 @@ bool JointTrajectoryInterface::trajectory_to_msgs(const trajectory_msgs::msg::Jo
 bool JointTrajectoryInterface::select(const std::vector<std::string>& ros_joint_names, const ros_JointTrajPt& ros_pt,
                       const std::vector<std::string>& rbt_joint_names, ros_JointTrajPt* rbt_pt)
 {
-  assert(ros_joint_names.size() == ros_pt.positions.size());
+  if (ros_joint_names.size() != ros_pt.positions.size() ||
+      (!ros_pt.velocities.empty() && ros_pt.velocities.size() != ros_joint_names.size()) ||
+      (!ros_pt.accelerations.empty() && ros_pt.accelerations.size() != ros_joint_names.size()) ||
+      (!ros_pt.effort.empty() && ros_pt.effort.size() != ros_joint_names.size())) return false;
 
   // initialize rbt_pt
   *rbt_pt = ros_pt;
-  rbt_pt->positions.clear(); rbt_pt->velocities.clear(); rbt_pt->accelerations.clear();
+  rbt_pt->positions.clear(); rbt_pt->velocities.clear(); rbt_pt->accelerations.clear(); rbt_pt->effort.clear();
 
   for (size_t rbt_idx=0; rbt_idx < rbt_joint_names.size(); ++rbt_idx)
   {
@@ -231,12 +385,14 @@ bool JointTrajectoryInterface::select(const std::vector<std::string>& ros_joint_
       if (!ros_pt.positions.empty()) rbt_pt->positions.push_back(default_joint_pos_);
       if (!ros_pt.velocities.empty()) rbt_pt->velocities.push_back(-1);
       if (!ros_pt.accelerations.empty()) rbt_pt->accelerations.push_back(-1);
+      if (!ros_pt.effort.empty()) rbt_pt->effort.push_back(0);
     }
     else
     {
       if (!ros_pt.positions.empty()) rbt_pt->positions.push_back(ros_pt.positions[ros_idx]);
       if (!ros_pt.velocities.empty()) rbt_pt->velocities.push_back(ros_pt.velocities[ros_idx]);
       if (!ros_pt.accelerations.empty()) rbt_pt->accelerations.push_back(ros_pt.accelerations[ros_idx]);
+      if (!ros_pt.effort.empty()) rbt_pt->effort.push_back(ros_pt.effort[ros_idx]);
     }
   }
   return true;
@@ -281,6 +437,7 @@ bool JointTrajectoryInterface::calc_velocity(const trajectory_msgs::msg::JointTr
   }
 
   // find largest velocity-ratio (closest to max joint-speed)
+  if (vel_ratios.empty()) { *rbt_velocity = default_vel_ratio_; return true; }
   int max_idx = std::max_element(vel_ratios.begin(), vel_ratios.end()) - vel_ratios.begin();
   
   if (vel_ratios[max_idx] > 0)
@@ -304,7 +461,7 @@ bool JointTrajectoryInterface::calc_duration(const trajectory_msgs::msg::JointTr
 {
   std::vector<double> durations;
   double this_time = rclcpp::Duration(pt.time_from_start).seconds();
-  static double last_time = 0;
+  double &last_time = last_time_;
 
   if (this_time <= last_time)  // earlier time => new trajectory.  Move slowly to first point.
     *rbt_duration = default_duration_;
@@ -316,10 +473,11 @@ bool JointTrajectoryInterface::calc_duration(const trajectory_msgs::msg::JointTr
   return true;
 }
 
-JointTrajPtMessage JointTrajectoryInterface::create_message(int seq, std::vector<double> joint_pos, double velocity, double duration)
+JointTrajPtMessage JointTrajectoryInterface::create_message(int seq, const std::vector<double> &joint_pos, double velocity, double duration)
 {
   industrial::joint_data::JointData pos;
-  assert(joint_pos.size() <= (unsigned int)pos.getMaxNumJoints());
+  if (joint_pos.size() > static_cast<size_t>(pos.getMaxNumJoints()))
+    throw std::invalid_argument("Too many axes for JointData");
 
   for (size_t i=0; i<joint_pos.size(); ++i)
     pos.setJoint(i, joint_pos[i]);
@@ -335,6 +493,7 @@ JointTrajPtMessage JointTrajectoryInterface::create_message(int seq, std::vector
 
 void JointTrajectoryInterface::trajectoryStop()
 {
+  std::lock_guard<std::recursive_mutex> guard(command_mutex_);
   JointTrajPtMessage jMsg;
   SimpleMessage msg, reply;
 
@@ -342,49 +501,37 @@ void JointTrajectoryInterface::trajectoryStop()
   jMsg.setSequence(SpecialSeqValues::STOP_TRAJECTORY);
   jMsg.toRequest(msg);
   RCLCPP_DEBUG(node_->get_logger(), "Sending stop command");
-  this->connection_->sendAndReceiveMsg(msg, reply);
+  last_command_success_ = ensureConnection() &&
+    connection_->sendAndReceiveMsg(msg, reply, 1000, false) &&
+    reply.getMessageType() == msg.getMessageType() &&
+    reply.getCommType() == industrial::simple_message::CommTypes::SERVICE_REPLY &&
+    reply.getReplyCode() == industrial::simple_message::ReplyTypes::SUCCESS;
+  if (!last_command_success_ && connection_)
+  {
+    discardSession();
+    RCLCPP_ERROR(node_->get_logger(), "Stop command exchange failed");
+  }
 }
 
 bool JointTrajectoryInterface::stopMotionCB(industrial_msgs::srv::StopMotion::Request::SharedPtr req,
                                             industrial_msgs::srv::StopMotion::Response::SharedPtr res)
 {
+  stopping_ = true;
+  std::lock_guard<std::recursive_mutex> guard(command_mutex_);
+  report(command::failed);
+  last_command_success_ = false;
   trajectoryStop();
-
-  // no success/fail result from trajectoryStop.  Assume success.
-  res->code.val = industrial_msgs::msg::ServiceReturnCode::SUCCESS;
+  stopping_ = false;
+  res->code.val = last_command_success_ ? industrial_msgs::msg::ServiceReturnCode::SUCCESS : industrial_msgs::msg::ServiceReturnCode::FAILURE;
 
   return true;  // always return true.  To distinguish between call-failed and service-unavailable.
 }
 
 bool JointTrajectoryInterface::is_valid(const trajectory_msgs::msg::JointTrajectory &traj)
 {
-  for (int i=0; i<traj.points.size(); ++i)
-  {
-    const trajectory_msgs::msg::JointTrajectoryPoint &pt = traj.points[i];
-
-    // check for non-empty positions
-    if (pt.positions.empty())
-      ROS_ERROR_RETURN(false, "Validation failed: Missing position data for trajectory pt %d", i);
-
-    // check for joint velocity limits
-    for (int j=0; j<pt.velocities.size(); ++j)
-    {
-      std::map<std::string, double>::iterator max_vel = joint_vel_limits_.find(traj.joint_names[j]);
-      if (max_vel == joint_vel_limits_.end()) continue;  // no velocity-checking if limit not defined
-
-      if (std::abs(pt.velocities[j]) > max_vel->second)
-        ROS_ERROR_RETURN(false, "Validation failed: Max velocity exceeded for trajectory pt %d, joint '%s'", i, traj.joint_names[j].c_str());
-    }
-
-    // check for valid timestamp
-    if ((i > 0) && (rclcpp::Duration(pt.time_from_start).seconds() == 0))
-      ROS_ERROR_RETURN(false, "Validation failed: Missing valid timestamp data for trajectory pt %d", i);
-  }
-
-  return true;
+  return command::valid(traj, all_joint_names_, joint_vel_limits_);
 }
 
-// copy robot JointState into local cache
 void JointTrajectoryInterface::jointStateCB(const sensor_msgs::msg::JointState::SharedPtr msg)
 {
   this->cur_joint_pos_ = *msg;

@@ -1,3 +1,5 @@
+#include <cmath>
+#include <set>
 /*
  * Software License Agreement (BSD License)
  *
@@ -48,7 +50,7 @@ bool getListParam(rclcpp::Node::SharedPtr node, const std::string param_name, st
 
   try
   {
-    node->declare_parameter(param_name, rclcpp::PARAMETER_STRING_ARRAY);
+    node->declare_parameter<std::vector<std::string>>(param_name, std::vector<std::string>{});
   }
   catch (const rclcpp::exceptions::ParameterAlreadyDeclaredException &)
   {
@@ -87,7 +89,7 @@ std::string vec2str(const std::vector<std::string> &vec)
   std::stringstream ss;
   std::copy(vec.begin(), vec.end(), std::ostream_iterator<std::string>(ss, delim.c_str()));
   s = ss.str();
-  return "[" + s.erase(s.length()-2) + "]";
+  return s.empty() ? "[]" : "[" + s.erase(s.length()-2) + "]";
 }
 
 bool getJointNames(rclcpp::Node::SharedPtr node, const std::string joint_list_param, const std::string urdf_param,
@@ -96,25 +98,31 @@ bool getJointNames(rclcpp::Node::SharedPtr node, const std::string joint_list_pa
   joint_names.clear();
 
   // 1) Try to read explicit list of joint names
-  if (node->has_parameter(joint_list_param) && getListParam(node, joint_list_param, joint_names))
+  if (getListParam(node, joint_list_param, joint_names) && !joint_names.empty())
   {
     RCLCPP_INFO(rclcpp::get_logger("industrial_utils"), "Found user-specified joint names in '%s': %s",
       joint_list_param.c_str(), vec2str(joint_names).c_str());
-    return true;
+    std::set<std::string> seen;
+    for (const auto &name : joint_names) if (!name.empty() && !seen.insert(name).second) return false;
+    return !seen.empty();
   }
   else
     RCLCPP_WARN(rclcpp::get_logger("industrial_utils"), "Unable to find user-specified joint names in '%s'",
       joint_list_param.c_str());
 
   // 2) Try to find joint names from URDF model
+  if (!node->has_parameter(urdf_param))
+    node->declare_parameter<std::string>(urdf_param, "");
   urdf::Model model;
   if ( node->has_parameter(urdf_param)
        && model.initString(node->get_parameter(urdf_param).as_string())
-       && findChainJointNames(model.getRoot(), true, joint_names) )
+       && findChainJointNames(model.getRoot(), true, joint_names) && !joint_names.empty() )
   {
     RCLCPP_INFO(rclcpp::get_logger("industrial_utils"), "Using joint names from URDF: '%s': %s",
       urdf_param.c_str(), vec2str(joint_names).c_str());
-    return true;
+    std::set<std::string> seen;
+    for (const auto &name : joint_names) if (!name.empty() && !seen.insert(name).second) return false;
+    return !seen.empty();
   }
   else
     RCLCPP_WARN(rclcpp::get_logger("industrial_utils"), "Unable to find URDF joint names in '%s'",
@@ -129,10 +137,13 @@ bool getJointNames(rclcpp::Node::SharedPtr node, const std::string joint_list_pa
 
 bool getJointVelocityLimits(rclcpp::Node::SharedPtr node, const std::string urdf_param_name, std::map<std::string, double> &velocity_limits)
 {
+  if (!node->has_parameter(urdf_param_name))
+    node->declare_parameter<std::string>(urdf_param_name, "");
   urdf::Model model;
   std::map<std::string, urdf::JointSharedPtr >::iterator iter;
 
-  if (!node->has_parameter(urdf_param_name) || !model.initString(node->get_parameter(urdf_param_name).as_string()))
+  const auto xml = node->get_parameter(urdf_param_name).as_string();
+  if (xml.empty() || !model.initString(xml))
     return false;
 
   velocity_limits.clear();
@@ -140,7 +151,7 @@ bool getJointVelocityLimits(rclcpp::Node::SharedPtr node, const std::string urdf
   {
     std::string joint_name(iter->first);
     urdf::JointLimitsSharedPtr limits = iter->second->limits;
-    if ( limits && (limits->velocity > 0) )
+    if ( limits && std::isfinite(limits->velocity) && limits->velocity > 0 )
       velocity_limits.insert(std::pair<std::string,double>(joint_name,limits->velocity));
   }
 

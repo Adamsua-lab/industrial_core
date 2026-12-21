@@ -91,12 +91,12 @@ bool MessageHandler::callback(SimpleMessage & in)
   
   if (validateMsg(in))
   {
-    this->internalCB(in);
+    rtn = this->internalCB(in);
   }
   else
   {
     LOG_ERROR("Invalid message passed to callback");
-    rtn = true;
+    rtn = false;
   }
   
   return rtn;

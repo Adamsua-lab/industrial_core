@@ -33,6 +33,8 @@
 #define JOINT_TRAJECTORY_STREAMER_H
 
 #include <thread>
+#include <condition_variable>
+#include <atomic>
 #include <mutex>
 #include "industrial_robot_client/joint_trajectory_interface.h"
 
@@ -117,11 +119,13 @@ protected:
 
   void trajectoryStop();
 
-  std::thread* streaming_thread_;
+  std::condition_variable_any wake_;
+  std::thread* streaming_thread_ = nullptr;
+  std::atomic<bool> stop_requested_{false};
   std::mutex mutex_;
   int current_point_;
   std::vector<JointTrajPtMessage> current_traj_;
-  TransferState state_;
+  std::atomic<TransferState> state_{TransferStates::IDLE};
   rclcpp::Time streaming_start_;
   int min_buffer_size_;
 };

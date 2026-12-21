@@ -217,7 +217,7 @@ public:
   bool unload(industrial::byte_array::ByteArray *buffer);
   unsigned int byteLength()
   {
-    return sizeof(industrial::shared_types::shared_real) + sizeof(industrial::shared_types::shared_int)
+    return 2 * sizeof(industrial::shared_types::shared_real) + sizeof(industrial::shared_types::shared_int)
         + this->joint_position_.byteLength();
   }
 

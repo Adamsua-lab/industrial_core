@@ -45,6 +45,7 @@ int main(int argc, char** argv)
   {
     rsi.run();
   }
+  else { rclcpp::shutdown(); return 1; }
   rclcpp::shutdown();
   return 0;
 }

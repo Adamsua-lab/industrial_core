@@ -70,6 +70,14 @@ public:
   TcpSocket();
   virtual ~TcpSocket();
 
+  /// A request/reply motion channel must be quiet between exchanges.
+  /// EOF, poll errors and unsolicited replies all make ACK attribution unsafe.
+  bool isIdle()
+  {
+    bool ready = false, error = false;
+    return isConnected() && !rawPoll(0, ready, error) && !error;
+  }
+
 private:
 
   // Virtual

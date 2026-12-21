@@ -104,7 +104,7 @@ public:
 	 * \param point index
 	 * \param point value
 	 *
-	 * \return true if value set, otherwise false (index greater than size)
+	 * \return true if value set, otherwise false (index outside [0, size))
 	 */
 	bool getPoint(industrial::shared_types::shared_int index,
 			industrial::joint_traj_pt::JointTrajPt & point);
@@ -152,13 +152,13 @@ public:
 	 */
 	bool operator==(JointTraj &rhs);
 
-	// Overrides - SimpleSerialize
+	// Empty trajectories have no encoding. Both load and unload reject them.
 	bool load(industrial::byte_array::ByteArray *buffer);
 	bool unload(industrial::byte_array::ByteArray *buffer);
 	unsigned int byteLength()
 	{
 		industrial::joint_traj_pt::JointTrajPt pt;
-		return this->size() * pt.byteLength();
+		return size() == 0 ? 0 : size() * pt.byteLength() + sizeof(industrial::shared_types::shared_int);
 	}
 
 private:

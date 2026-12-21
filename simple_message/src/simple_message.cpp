@@ -81,6 +81,7 @@ bool SimpleMessage::init(int msgType, int commType, int replyCode, ByteArray & d
 
 bool SimpleMessage::init(ByteArray & msg)
 {
+  data_.init();
   int dataSize = 0;
   bool rtn = false;
 
